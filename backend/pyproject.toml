@@ -48,6 +48,9 @@ testpaths = ["apps", "tests"]
 line-length = 120
 target-version = "py312"
 
+[tool.ruff.format]
+exclude = ["**/migrations/**"]  # Django writes these; never reformat applied migrations
+
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "S", "UP", "DJ"]
 ignore = ["S101", "S105", "S106"]
