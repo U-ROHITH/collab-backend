@@ -119,11 +119,8 @@ STORAGES = {
 # Admin login (session + CSRF) needs the public origin when behind Render's proxy.
 CSRF_TRUSTED_ORIGINS = env.list(
     "CSRF_TRUSTED_ORIGINS",
-    default=["https://linkloom-frontend.vercel.app", "https://linkloom-orcin.vercel.app"],
+    default=["https://linkloom-orcin.vercel.app"],
 )
-for _origin in ("https://linkloom-frontend.vercel.app", "https://linkloom-orcin.vercel.app"):
-    if _origin not in CSRF_TRUSTED_ORIGINS:
-        CSRF_TRUSTED_ORIGINS.append(_origin)
 if _render_host := env("RENDER_EXTERNAL_HOSTNAME", default=""):
     CSRF_TRUSTED_ORIGINS.append(f"https://{_render_host}")
 
@@ -156,12 +153,9 @@ GALLERY_MAX_ITEMS = 12
 # --- CORS -----------------------------------------------------------------------------------
 CORS_ALLOWED_ORIGINS = env.list(
     "CORS_ALLOWED_ORIGINS",
-    default=["https://linkloom-frontend.vercel.app", "https://linkloom-orcin.vercel.app"],
+    default=["https://linkloom-orcin.vercel.app"],
 )
-for _origin in ("https://linkloom-frontend.vercel.app", "https://linkloom-orcin.vercel.app"):
-    if _origin not in CORS_ALLOWED_ORIGINS:
-        CORS_ALLOWED_ORIGINS.append(_origin)
-# Patterns for preview deployments, e.g. ^https://linkloom-frontend-[a-z0-9-]+\.vercel\.app$
+# Optional regex patterns for origin allowlisting (empty by default).
 CORS_ALLOWED_ORIGIN_REGEXES = env.list("CORS_ALLOWED_ORIGIN_REGEXES", default=[])
 CORS_ALLOW_CREDENTIALS = False  # bearer tokens, not cookies
 # Off by default. Auth is a bearer header (never cookies), so even allow-all wouldn't let another site act as a
