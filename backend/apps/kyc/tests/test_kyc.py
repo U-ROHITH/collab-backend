@@ -231,17 +231,21 @@ def _assert_kyc_required(resp: Any) -> None:
     assert resp.json()["error"]["code"] == "KYC_REQUIRED"
 
 
-def test_gates_block_unverified_creators_but_never_brands(
+def test_unverified_approved_creators_can_bid_and_accept_offers(
     make_brand: Any, make_creator: Any, campaign_payload: dict[str, Any], package: Any
 ) -> None:
     brand, creator = make_brand("Verified"), make_creator("Verified Creator")
     new_brand, new_creator = make_brand("Unverified", kyc=False), make_creator("Unverified C", kyc=False)
+    unapproved_creator = make_creator("Pending C", approved=False, kyc=False)
     campaign = brand.post("/v1/campaigns/", campaign_payload, format="json").json()["data"]
 
-    # brand KYC is voluntary: an unverified brand can still post
+    # Brand KYC is voluntary: an unverified brand can post, send offers, and checkout
     assert new_brand.post("/v1/campaigns/", campaign_payload, format="json").status_code == 201
     bid = {"price": 800_000, "message": "hi", "deliveryDays": 5}
-    _assert_kyc_required(new_creator.post(f"/v1/campaigns/{campaign['id']}/bids/", bid, format="json"))
+    assert new_creator.post(f"/v1/campaigns/{campaign['id']}/bids/", bid, format="json").status_code == 201
+    # Unapproved creators still cannot bid
+    assert unapproved_creator.post(f"/v1/campaigns/{campaign['id']}/bids/", bid, format="json").status_code == 404
+
     offer = {
         "creatorId": str(creator.user.creator.id),
         "deliverable": "1 Reel",
@@ -255,15 +259,20 @@ def test_gates_block_unverified_creators_but_never_brands(
     checkout = new_brand.post("/v1/cart/checkout/", {"usageRights": USAGE_RIGHTS}, format="json")
     assert checkout.status_code == 201, checkout.json()
 
-    # a verified brand sends an offer; the unverified creator can decline but not accept
+    # An unverified approved creator can accept offers (and decline them) without KYC_REQUIRED
     sent = brand.post("/v1/offers/", {**offer, "creatorId": str(new_creator.user.creator.id)}, format="json")
     assert sent.status_code == 201, sent.json()
     oid = sent.json()["data"]["id"]
-    _assert_kyc_required(new_creator.patch(f"/v1/creators/me/offers/{oid}/", {"status": "accepted"}, format="json"))
-    declined = new_creator.patch(f"/v1/creators/me/offers/{oid}/", {"status": "rejected"}, format="json")
+    accepted = new_creator.patch(f"/v1/creators/me/offers/{oid}/", {"status": "accepted"}, format="json")
+    assert accepted.status_code == 200, accepted.json()
+    assert accepted.json()["data"]["order"] is not None
+
+    sent2 = brand.post("/v1/offers/", {**offer, "creatorId": str(new_creator.user.creator.id)}, format="json")
+    declined = new_creator.patch(
+        f"/v1/creators/me/offers/{sent2.json()['data']['id']}/", {"status": "rejected"}, format="json"
+    )
     assert declined.status_code == 200
 
-    # verified users pass every gate
     assert creator.post(f"/v1/campaigns/{campaign['id']}/bids/", bid, format="json").status_code == 201
 
 
@@ -308,23 +317,21 @@ def test_admin_review_actions(new_creator: APIClient, new_brand: APIClient, monk
     assert not model_admin.has_add_permission(request) and not model_admin.has_delete_permission(request)
 
 
-def test_orders_need_both_parties_verified(
+def test_orders_succeed_for_unverified_approved_creators(
     make_brand: Any, make_creator: Any, campaign_payload: dict[str, Any]
 ) -> None:
-    """Gate lives in create_order, so bid select / checkout / offer send can't skip the creator's KYC."""
+    """Order creation allows approved creators even if KYC is not yet verified or rejected."""
     brand = make_brand("Verified")
     creator = make_creator("Was Verified")
     campaign = brand.post("/v1/campaigns/", campaign_payload, format="json").json()["data"]
     bid = creator.post(
         f"/v1/campaigns/{campaign['id']}/bids/", {"price": 800_000, "message": "hi", "deliveryDays": 5}, format="json"
     ).json()["data"]
-    KycProfile.objects.filter(user=creator.user).update(status=KycStatus.REJECTED)  # e.g. ops revoked it
+    KycProfile.objects.filter(user=creator.user).update(status=KycStatus.REJECTED)
 
     resp = brand.post(f"/v1/campaigns/{campaign['id']}/bids/{bid['id']}/select/")
-    assert resp.status_code == 422 and resp.json()["error"]["code"] == "COUNTERPARTY_KYC_PENDING"
-    assert "creator" in resp.json()["error"]["message"]
+    assert resp.status_code == 201, resp.json()
 
-    # unverified creator's package can't be checked out either
     from apps.creators.models import CreatorPackage
 
     pkg = CreatorPackage.objects.create(
@@ -337,7 +344,7 @@ def test_orders_need_both_parties_verified(
     )
     brand.post("/v1/cart/", {"packageId": str(pkg.id)}, format="json")
     checkout = brand.post("/v1/cart/checkout/", {"usageRights": USAGE_RIGHTS}, format="json")
-    assert checkout.status_code == 422 and checkout.json()["error"]["code"] == "COUNTERPARTY_KYC_PENDING"
+    assert checkout.status_code == 201, checkout.json()
 
 
 def test_staff_cannot_review_own_kyc(make_creator: Any) -> None:

@@ -67,3 +67,47 @@ def test_category_filter_matches_whole_categories(make_creator: Any, anon: APICl
     b.patch(ME, {"categories": ["Art"]}, format="json")
     names = [c["displayName"] for c in anon.get("/v1/creators/?category=art").json()["data"]]
     assert names == ["Art Person"]
+
+
+def test_creator_upi_id_private_validated_and_synced(make_creator: Any, anon: APIClient) -> None:
+    from apps.identity.models import AdminRole, Role, User
+    from apps.identity.services import issue_admin_tokens
+    from apps.kyc.models import KycProfile
+
+    creator = make_creator("UPI Test", kyc=False)
+    KycProfile.objects.create(user=creator.user)
+
+    # Invalid UPI rejected with 400
+    bad = creator.patch(ME, {"upiId": "not_a_upi"}, format="json")
+    assert bad.status_code == 400
+    assert "upiId" in bad.json()["error"]["details"]
+
+    # Valid UPI saved, returned on /creators/me/, and synced to editable KycProfile
+    ok = creator.patch(ME, {"upiId": "ananya.rao@okicici"}, format="json")
+    assert ok.status_code == 200, ok.json()
+    assert ok.json()["data"]["upiId"] == "ananya.rao@okicici"
+    assert _me(creator)["upiId"] == "ananya.rao@okicici"
+
+    kyc = KycProfile.objects.get(user=creator.user)
+    assert kyc.upi_id_masked == "an***@okicici"
+    assert kyc.payout_method == "upi"
+
+    # Never leaked on public creator list or detail
+    card = anon.get("/v1/creators/").json()["data"][0]
+    assert "upiId" not in card
+    assert "upiId" not in anon.get(f"/v1/creators/{card['id']}/").json()["data"]
+
+    # Visible to Trust & Safety / Super Admin
+    admin = User.objects.create_user(
+        email="ts_upi@linkloom.test", role=Role.ADMIN, admin_role=AdminRole.TRUST_SAFETY, is_staff=True
+    )
+    adm = APIClient()
+    adm.credentials(HTTP_AUTHORIZATION=f"Bearer {issue_admin_tokens(admin).access}")
+    detail = adm.get(f"/v1/admin/users/creators/{creator.user.creator.id}/")
+    assert detail.status_code == 200
+    assert detail.json()["data"]["upiId"] == "ananya.rao@okicici"
+
+    # Clearing via null or blank works
+    cleared = creator.patch(ME, {"upiId": ""}, format="json")
+    assert cleared.status_code == 200
+    assert cleared.json()["data"]["upiId"] is None

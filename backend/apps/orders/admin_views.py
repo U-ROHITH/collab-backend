@@ -1,6 +1,8 @@
+import secrets
+import uuid
 from uuid import UUID
 
-from django.db import models, transaction
+from django.db import IntegrityError, models, transaction
 from django.db.models import Q, Sum
 from django.utils import timezone
 from drf_spectacular.utils import OpenApiParameter, extend_schema
@@ -14,7 +16,8 @@ from apps.core.audit import record_audit
 from apps.core.exceptions import Conflict, NotFound
 from apps.identity.models import AdminRole
 from apps.identity.permissions import RequireAdminRoles
-from apps.money.models import CreatorWallet, WalletTransaction, WithdrawalRequest
+from apps.money.models import CreatorWallet, PaymentReceipt, PaymentSession, WalletTransaction, WithdrawalRequest
+from apps.money.serializers import PaymentReceiptOutput
 from apps.notifications.services import notify
 from apps.orders.admin_serializers import (
     AdminDisputeDetailOutput,
@@ -25,6 +28,8 @@ from apps.orders.admin_serializers import (
     AdminEscrowActionResult,
     AdminOrderDetailOutput,
     AdminOrderListOutput,
+    AdminOrderMarkPaidInput,
+    AdminOrderMarkPaidResult,
     AdminOrderPipelineOutput,
     AdminReviewActionResult,
     AdminReviewKeepInput,
@@ -32,6 +37,7 @@ from apps.orders.admin_serializers import (
     AdminReviewReasonInput,
 )
 from apps.orders.models import Dispute, DisputeStatus, IdempotencyRecord, Order, OrderStatus, Review, ReviewStatus
+from apps.orders.services import system_event
 from apps.orders.state_machine import force_refund_order, force_release_order, restore_order_status
 
 ESCROW_HELD_STATUSES = (
@@ -607,6 +613,109 @@ class AdminOrderRefundView(APIView):
             )
 
             return Response(resp_data, status=http_status.HTTP_200_OK)
+
+
+@extend_schema(tags=["Admin - Finance"])
+class AdminOrderMarkPaidView(APIView):
+    """Manually mark an awaiting_payment order as paid/funded (finance or super_admin)."""
+
+    permission_classes = [RequireAdminRoles(AdminRole.FINANCE, AdminRole.SUPER_ADMIN)]
+
+    @extend_schema(request=AdminOrderMarkPaidInput, responses={200: AdminOrderMarkPaidResult})
+    def post(self, request: Request, id: UUID) -> Response:
+        inp = AdminOrderMarkPaidInput(data=request.data or {})
+        inp.is_valid(raise_exception=True)
+        v = inp.validated_data
+        payment_ref = (
+            (v.get("paymentReference") or v.get("reference") or "").strip()
+            or f"manual_pay_{uuid.uuid4().hex[:16]}"
+        )
+        note = (v.get("note") or v.get("reason") or "").strip()
+
+        with transaction.atomic():
+            order = (
+                Order.objects.select_for_update(of=("self",))
+                .select_related("brand", "creator", "brand__owner", "creator__user")
+                .filter(pk=id)
+                .first()
+            )
+            if order is None:
+                raise NotFound("Order not found.")
+            if order.status != OrderStatus.AWAITING_PAYMENT:
+                raise Conflict(
+                    f"Order in status '{order.status}' cannot be marked paid.",
+                    code="INVALID_STATUS",
+                )
+
+            order = system_event(
+                order_id=order.id,
+                event="fund",
+                reason=f"Marked paid by admin ({payment_ref})",
+            )
+
+            now = timezone.now()
+            session = PaymentSession.objects.select_for_update().filter(order=order, status="created").first()
+            manual_meta = {
+                "markedPaidBy": str(request.user.id),
+                "reference": payment_ref,
+                **({"note": note} if note else {}),
+            }
+            if session is not None:
+                session.status = "paid"
+                session.metadata = {**(session.metadata or {}), **manual_meta}
+                session.save(update_fields=["status", "metadata", "updated_at"])
+            else:
+                session = PaymentSession.objects.create(
+                    brand=order.brand,
+                    order=order,
+                    gateway="manual",
+                    gateway_order_id=f"manual_ord_{uuid.uuid4().hex[:16]}",
+                    amount_paise=order.brand_total_paise,
+                    currency="INR",
+                    status="paid",
+                    metadata={"orderIds": [str(order.id)], **manual_meta},
+                )
+
+            receipt_number = f"REC-{now.strftime('%Y%m%d')}-{secrets.token_hex(4).upper()}"
+            try:
+                receipt = PaymentReceipt.objects.create(
+                    payment_session=session,
+                    order=order,
+                    brand=order.brand,
+                    gateway_payment_id=payment_ref,
+                    gateway_signature="",
+                    amount_paise=order.brand_total_paise,
+                    currency="INR",
+                    status="succeeded",
+                    receipt_number=receipt_number,
+                )
+            except IntegrityError:
+                raise Conflict("Payment reference already recorded.", code="DUPLICATE_PAYMENT_REFERENCE") from None
+
+            audit = record_audit(
+                admin=request.user,
+                action="order.mark_paid",
+                target=order,
+                detail={
+                    "reference": payment_ref,
+                    "receiptNumber": receipt.receipt_number,
+                    "amountPaise": order.brand_total_paise,
+                    **({"note": note} if note else {}),
+                },
+            )
+
+            order = (
+                Order.objects.select_related("brand", "creator", "brand__owner", "creator__user")
+                .get(pk=order.pk)
+            )
+            return Response(
+                {
+                    "order": AdminOrderListOutput(order).data,
+                    "receipt": PaymentReceiptOutput(receipt).data,
+                    "audit": audit,
+                },
+                status=http_status.HTTP_200_OK,
+            )
 
 
 # --- Dispute Administration --------------------------------------------------------

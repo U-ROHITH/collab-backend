@@ -1,3 +1,4 @@
+import re
 from typing import Any
 
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -11,6 +12,7 @@ from apps.creators.models import Creator, CreatorPackage, Platform, RepliesWithi
 
 STATS_PLATFORMS = ("instagram", "youtube")
 STAT_KEYS = ("followersCount", "engagementRate", "avgViews")
+_UPI = re.compile(r"^[\w.\-_]{2,256}@[a-zA-Z]{2,64}$")
 
 
 def money(paise: int | None) -> dict[str, Any] | None:
@@ -393,12 +395,16 @@ class CreatorDetailOutput(CreatorCardOutput):
 
 class CreatorSelfOutput(CreatorCardOutput):
     approvalStatus = serializers.CharField(source="approval_status")  # noqa: N815
+    upiId = serializers.SerializerMethodField()  # noqa: N815
     packages = PackageOutput(many=True, read_only=True)
     gallery = GalleryItemOutput(source="media", many=True, read_only=True)
 
     class Meta(CreatorCardOutput.Meta):
-        # dob is personal data: only the creator sees it, never the public card or detail.
-        fields = (*CreatorCardOutput.Meta.fields, "dob", "approvalStatus", "packages", "gallery")
+        # dob and upiId are personal data: only the creator (and admins) see them, never public views.
+        fields = (*CreatorCardOutput.Meta.fields, "dob", "upiId", "approvalStatus", "packages", "gallery")
+
+    def get_upiId(self, obj: Creator) -> str | None:  # noqa: N802
+        return obj.upi_id or None
 
 
 class CreatorProfileInput(StrictSerializer):
@@ -416,6 +422,7 @@ class CreatorProfileInput(StrictSerializer):
     avatarUrl = serializers.CharField(max_length=500, required=False, allow_blank=True, allow_null=True)  # noqa: N815
     avatar = serializers.CharField(max_length=500, required=False, allow_blank=True, allow_null=True)
     avatarUploadId = serializers.UUIDField(required=False, allow_null=True)  # noqa: N815
+    upiId = serializers.CharField(max_length=320, required=False, allow_blank=True, allow_null=True)  # noqa: N815
     followerCount = FormIntegerField(min_value=0, max_value=2_000_000_000, required=False, allow_null=True)  # noqa: N815
     instagram = PlatformInputField(platform="instagram", required=False, allow_null=True)
     youtube = PlatformInputField(platform="youtube", required=False, allow_null=True)
@@ -442,6 +449,16 @@ class CreatorProfileInput(StrictSerializer):
 
     def validate_avatar(self, value: str | None) -> str:
         return self._clean_avatar(value)
+
+    def validate_upiId(self, value: str | None) -> str:  # noqa: N802
+        if not value:
+            return ""
+        val = value.strip()
+        if not val:
+            return ""
+        if not _UPI.match(val):
+            raise serializers.ValidationError("Enter a valid UPI ID (e.g. name@okicici).")
+        return val
 
     def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
         city, region = attrs.get("city"), attrs.get("region")

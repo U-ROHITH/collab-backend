@@ -391,3 +391,95 @@ def test_admin_upload_download_url_creates_audit_entry(creator: APIClient, fake_
 
     # Verify upload.view audit log was recorded
     assert AuditLog.objects.filter(actor=admin, action="upload.view", entity_id=str(up.id)).exists()
+
+
+def test_admin_order_mark_paid_transitions_and_creates_receipt(creator: APIClient, brand: APIClient) -> None:
+    from apps.messaging.models import Conversation
+    from apps.money.models import PaymentReceipt, PaymentSession
+
+    order = _create_test_order(brand.user, creator.user, status=OrderStatus.AWAITING_PAYMENT)
+
+    # Trust & Safety cannot mark paid (finance or super_admin only)
+    ts_client, _ = _make_admin_client(role=AdminRole.TRUST_SAFETY)
+    assert ts_client.post(f"/v1/admin/finance/orders/{order.id}/mark-paid/", {}, format="json").status_code == 403
+
+    fin_client, fin_admin = _make_admin_client(role=AdminRole.FINANCE)
+    resp = fin_client.post(
+        f"/v1/admin/finance/orders/{order.id}/mark-paid/",
+        {"paymentReference": "UTR123456789", "note": "Verified manual NEFT receipt"},
+        format="json",
+    )
+    assert resp.status_code == 200, resp.json()
+    data = resp.json()["data"]
+    assert data["order"]["status"] == OrderStatus.FUNDED
+    assert data["order"]["fundedAt"] is not None
+    assert data["receipt"]["paymentId"] == "UTR123456789"
+    assert data["receipt"]["status"] == "succeeded"
+    assert data["audit"]["hash"]
+
+    order.refresh_from_db()
+    assert order.status == OrderStatus.FUNDED
+    assert Conversation.objects.filter(brand=order.brand, creator=order.creator).exists()
+    assert Notification.objects.filter(user=brand.user, type="order_funded").exists()
+    assert Notification.objects.filter(user=creator.user, type="order_funded").exists()
+    assert PaymentSession.objects.filter(order=order, status="paid", gateway="manual").exists()
+    assert PaymentReceipt.objects.filter(order=order, gateway_payment_id="UTR123456789").exists()
+    assert AuditLog.objects.filter(actor=fin_admin, action="order.mark_paid", entity_id=str(order.id)).exists()
+
+    # Marking an already-funded order returns 409 INVALID_STATUS
+    again = fin_client.post(f"/v1/admin/finance/orders/{order.id}/mark-paid/", {}, format="json")
+    assert again.status_code == 409
+    assert again.json()["error"]["code"] == "INVALID_STATUS"
+
+
+def test_admin_payout_list_includes_upi_and_mark_sent(make_creator: Any) -> None:
+    cr_client = make_creator("Payout Creator", kyc=False)
+    cr = cr_client.user.creator
+    cr.upi_id = "payout.creator@okicici"
+    cr.save(update_fields=["upi_id"])
+
+    wallet, _ = CreatorWallet.objects.get_or_create(creator=cr)
+    w = WithdrawalRequest.objects.create(
+        creator=cr,
+        wallet=wallet,
+        amount_paise=75_000,
+        payout_method="upi",
+        payout_details={},
+        status="pending",
+    )
+
+    ts_client, _ = _make_admin_client(role=AdminRole.TRUST_SAFETY)
+    assert ts_client.post(f"/v1/admin/finance/payouts/{w.id}/mark-sent/", {}, format="json").status_code == 403
+
+    fin_client, fin_admin = _make_admin_client(role=AdminRole.FINANCE)
+    list_resp = fin_client.get("/v1/admin/finance/payouts/?status=pending")
+    assert list_resp.status_code == 200
+    item = next(p for p in list_resp.json()["data"] if p["id"] == str(w.id))
+    assert item["upiId"] == "payout.creator@okicici"
+    assert item["payoutMethod"] == "upi: ***@okicici"
+
+    exp_resp = fin_client.get("/v1/admin/finance/payouts/export/")
+    assert exp_resp.status_code == 200
+    assert "payout.creator@okicici" in exp_resp.content.decode()
+
+    sent_resp = fin_client.post(
+        f"/v1/admin/finance/payouts/{w.id}/mark-sent/",
+        {"reference": "UPI-REF-998877", "note": "Paid via GPay"},
+        format="json",
+    )
+    assert sent_resp.status_code == 200, sent_resp.json()
+    sdata = sent_resp.json()["data"]
+    assert sdata["payout"]["status"] == "completed"
+    assert sdata["payout"]["reference"] == "UPI-REF-998877"
+    assert sdata["payout"]["processedAt"] is not None
+    assert sdata["audit"]["hash"]
+
+    w.refresh_from_db()
+    assert w.status == "completed"
+    assert w.processed_at is not None
+    assert AuditLog.objects.filter(actor=fin_admin, action="payout.mark_sent", entity_id=str(w.id)).exists()
+    assert Notification.objects.filter(user=cr.user, type="payout_sent").exists()
+
+    again = fin_client.post(f"/v1/admin/finance/payouts/{w.id}/mark-sent/", {}, format="json")
+    assert again.status_code == 409
+    assert again.json()["error"]["code"] == "ALREADY_COMPLETED"

@@ -5,6 +5,7 @@ from rest_framework import serializers
 
 from apps.core.serializers import StrictSerializer
 from apps.kyc.admin_serializers import AdminAuditOutput
+from apps.money.serializers import PaymentReceiptOutput
 from apps.orders.models import Dispute, Order, Review
 
 
@@ -203,6 +204,19 @@ class AdminEscrowActionResult(serializers.Serializer):
     order = AdminOrderListOutput()
     audit = AdminAuditOutput()
     disputeResolved = serializers.BooleanField()  # noqa: N815
+
+
+class AdminOrderMarkPaidInput(StrictSerializer):
+    paymentReference = serializers.CharField(required=False, allow_blank=True, max_length=120, default="")  # noqa: N815
+    reference = serializers.CharField(required=False, allow_blank=True, max_length=120, default="")
+    note = serializers.CharField(required=False, allow_blank=True, max_length=1000, default="")
+    reason = serializers.CharField(required=False, allow_blank=True, max_length=500, default="")
+
+
+class AdminOrderMarkPaidResult(serializers.Serializer):
+    order = AdminOrderListOutput()
+    receipt = PaymentReceiptOutput()
+    audit = AdminAuditOutput()
 
 
 class AdminDisputeListOutput(serializers.ModelSerializer):

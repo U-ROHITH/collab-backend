@@ -3,6 +3,7 @@ import io
 from datetime import timedelta
 from uuid import UUID
 
+from django.db import transaction
 from django.db.models import Sum
 from django.http import HttpResponse
 from django.utils import timezone
@@ -12,14 +13,19 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.core.audit import record_audit
+from apps.core.exceptions import Conflict, NotFound
 from apps.identity.models import AdminRole
 from apps.identity.permissions import RequireAdminRoles
 from apps.money.admin_serializers import (
     AdminFinanceSummaryOutput,
+    AdminPayoutMarkSentInput,
+    AdminPayoutMarkSentResult,
     AdminPayoutOutput,
     AdminPlatformRulesOutput,
+    extract_creator_upi,
 )
 from apps.money.models import PlatformRule, WithdrawalRequest
+from apps.notifications.services import notify
 from apps.orders.admin_views import ESCROW_HELD_STATUSES
 from apps.orders.models import Order, OrderStatus
 
@@ -152,7 +158,7 @@ class AdminPayoutListView(APIView):
         responses={200: AdminPayoutOutput(many=True)},
     )
     def get(self, request: Request) -> Response:
-        qs = WithdrawalRequest.objects.select_related("creator", "creator__user").all()
+        qs = WithdrawalRequest.objects.select_related("creator", "creator__user", "creator__user__kyc").all()
 
         st = request.query_params.get("status")
         if st:
@@ -183,7 +189,7 @@ class AdminPayoutExportView(APIView):
 
     @extend_schema(responses={200: None})
     def get(self, request: Request) -> HttpResponse:
-        qs = WithdrawalRequest.objects.select_related("creator", "creator__user").all()
+        qs = WithdrawalRequest.objects.select_related("creator", "creator__user", "creator__user__kyc").all()
 
         st = request.query_params.get("status")
         if st:
@@ -202,6 +208,7 @@ class AdminPayoutExportView(APIView):
             "Amount (INR)",
             "Status",
             "Payout Method",
+            "UPI ID",
             "Created At",
             "Processed At",
         ])
@@ -209,11 +216,12 @@ class AdminPayoutExportView(APIView):
         for p in payouts:
             details = p.payout_details or {}
             method = p.payout_method or "bank_transfer"
+            creator_upi = extract_creator_upi(p) or ""
             if method == "upi":
-                vpa = details.get("vpa", "")
+                vpa = creator_upi
                 masked_method = f"upi: ***@{vpa.split('@')[1]}" if "@" in vpa else "upi: ***"
             else:
-                acc = details.get("account_number", "")
+                acc = details.get("accountNumber") or details.get("account_number") or ""
                 masked_method = f"bank: ***{acc[-4:]}" if len(acc) >= 4 else "bank: ***"
 
             writer.writerow([
@@ -224,6 +232,7 @@ class AdminPayoutExportView(APIView):
                 f"{p.amount_paise / 100.0:.2f}",
                 p.status,
                 masked_method,
+                creator_upi,
                 p.created_at.isoformat() if p.created_at else "",
                 p.processed_at.isoformat() if p.processed_at else "",
             ])
@@ -238,3 +247,77 @@ class AdminPayoutExportView(APIView):
         response = HttpResponse(output.getvalue(), content_type="text/csv")
         response["Content-Disposition"] = 'attachment; filename="payouts.csv"'
         return response
+
+
+@extend_schema(tags=["Admin - Finance"])
+class AdminPayoutMarkSentView(APIView):
+    """Mark a pending or processing withdrawal/payout as sent/completed."""
+
+    permission_classes = [RequireAdminRoles(AdminRole.FINANCE, AdminRole.SUPER_ADMIN)]
+
+    @extend_schema(request=AdminPayoutMarkSentInput, responses={200: AdminPayoutMarkSentResult})
+    def post(self, request: Request, id: UUID) -> Response:
+        inp = AdminPayoutMarkSentInput(data=request.data or {})
+        inp.is_valid(raise_exception=True)
+        v = inp.validated_data
+        reference = (v.get("reference") or v.get("utr") or "").strip()
+        note = (v.get("note") or "").strip()
+
+        with transaction.atomic():
+            withdrawal = (
+                WithdrawalRequest.objects.select_for_update(of=("self",))
+                .select_related("creator", "creator__user", "creator__user__kyc")
+                .filter(pk=id)
+                .first()
+            )
+            if withdrawal is None:
+                raise NotFound("Payout not found.")
+            if withdrawal.status == "completed":
+                raise Conflict("Payout has already been marked as sent.", code="ALREADY_COMPLETED")
+            if withdrawal.status == "rejected":
+                raise Conflict("Rejected payout cannot be marked as sent.", code="INVALID_STATUS")
+
+            now = timezone.now()
+            details = dict(withdrawal.payout_details or {})
+            details["markedSentBy"] = str(request.user.id)
+            if reference:
+                details["reference"] = reference
+            if note:
+                details["note"] = note
+
+            withdrawal.status = "completed"
+            withdrawal.processed_at = now
+            withdrawal.payout_details = details
+            withdrawal.save(update_fields=["status", "processed_at", "payout_details", "updated_at"])
+
+            audit = record_audit(
+                admin=request.user,
+                action="payout.mark_sent",
+                target=withdrawal,
+                detail={
+                    "creatorId": str(withdrawal.creator_id),
+                    "amountPaise": withdrawal.amount_paise,
+                    **({"reference": reference} if reference else {}),
+                    **({"note": note} if note else {}),
+                },
+            )
+
+            if withdrawal.creator and withdrawal.creator.user_id:
+                notify(
+                    user_id=withdrawal.creator.user_id,
+                    type="payout_sent",
+                    title="Payout Sent",
+                    body=f"Your payout of ₹{withdrawal.amount_paise // 100} has been sent.",
+                    data={
+                        "withdrawalId": str(withdrawal.id),
+                        "amountPaise": withdrawal.amount_paise,
+                        **({"reference": reference} if reference else {}),
+                    },
+                )
+
+            return Response(
+                {
+                    "payout": AdminPayoutOutput(withdrawal).data,
+                    "audit": audit,
+                }
+            )

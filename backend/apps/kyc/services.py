@@ -40,16 +40,8 @@ class CounterpartyKycPending(DomainError):
 
 
 def require_order_parties_verified(*, actor: User, brand_owner: User | None, creator_user: User | None) -> None:
-    """Every order needs both sides verified, whichever route creates it (bid select, offer accept,
-    checkout). The caller gets 403 KYC_REQUIRED for their own KYC, 422 COUNTERPARTY_KYC_PENDING for the other side's."""
-    if not settings.KYC_ENFORCED:
-        return
-    for party in (creator_user,):  # brand KYC is voluntary: only the creator (who gets paid) must be verified
-        if party is None or status_of(party) != KycStatus.VERIFIED:
-            if party is not None and party.pk == actor.pk:
-                raise KycRequired()
-            role = "creator" if party is creator_user else "brand"
-            raise CounterpartyKycPending(f"This {role} hasn't finished KYC verification yet.")
+    """Order creation no longer blocks on creator or brand KYC verification."""
+    return None
 
 
 def get_or_create(user: User) -> KycProfile:
@@ -143,7 +135,12 @@ def save_bank(
             kyc.upi_id_masked = ""
             kyc.upi_id_ciphertext = ""
             update_fields.extend(["upi_id_masked", "upi_id_ciphertext"])
-        return _save_step(kyc, update_fields)
+        kyc = _save_step(kyc, update_fields)
+        if has_upi and getattr(user, "role", None) == "creator":
+            from apps.creators.models import Creator
+
+            Creator.objects.filter(user=user).update(upi_id=upi_id)
+        return kyc
 
 
 _CHECK_LABELS = {

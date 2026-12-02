@@ -52,6 +52,7 @@ class AdminCreatorListOutput(serializers.ModelSerializer):
     userStatus = serializers.SerializerMethodField()  # noqa: N815
     suspension = serializers.SerializerMethodField()
     kycStatus = serializers.SerializerMethodField()  # noqa: N815
+    upiId = serializers.SerializerMethodField()  # noqa: N815
     reportsCount = serializers.SerializerMethodField()  # noqa: N815
     createdAt = serializers.DateTimeField(source="created_at")  # noqa: N815
 
@@ -74,6 +75,7 @@ class AdminCreatorListOutput(serializers.ModelSerializer):
             "userStatus",
             "suspension",
             "kycStatus",
+            "upiId",
             "reportsCount",
             "createdAt",
         )
@@ -108,6 +110,9 @@ class AdminCreatorListOutput(serializers.ModelSerializer):
             return "not_started"
         kyc = getattr(obj.user, "kyc", None)
         return kyc.status if kyc else "not_started"
+
+    def get_upiId(self, obj: Creator) -> str | None:  # noqa: N802
+        return obj.upi_id or None
 
     def get_reportsCount(self, obj: Creator) -> int:  # noqa: N802
         count = getattr(obj, "reports_count", None)

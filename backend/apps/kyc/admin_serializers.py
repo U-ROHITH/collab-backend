@@ -394,7 +394,7 @@ class AdminVerificationDetailOutput(serializers.ModelSerializer):
         from apps.kyc.services import mask_upi
 
         c = getattr(u, "creator", None) or (Creator.objects.filter(user=u).first() if obj.kind == "creator" else None)
-        upi_id = k.upi_id_masked or None
+        upi_id = k.upi_id_masked or (mask_upi(c.upi_id) if (c and c.upi_id) else None)
         w = None
         if c:
             from apps.money.models import WithdrawalRequest

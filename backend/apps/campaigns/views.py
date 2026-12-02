@@ -23,7 +23,6 @@ from apps.core.exceptions import NotFound
 from apps.core.public_cache import cache_for_guests
 from apps.identity.models import Role
 from apps.identity.permissions import IsApprovedCreator, IsBrand, IsBrandOrCreator, IsCreator
-from apps.kyc.services import require_verified as require_kyc
 from apps.orders.serializers import OrderOutput
 
 
@@ -146,7 +145,6 @@ class BidListCreateView(ListAPIView):
     def post(self, request: Request, campaign_id: UUID) -> Response:
         if not IsApprovedCreator().has_permission(request, self):
             raise NotFound()
-        require_kyc(request.user)
         data = BidInput(data=request.data)
         data.is_valid(raise_exception=True)
         bid = services.create_bid(creator=request.user.creator, campaign_id=campaign_id, data=data.validated_data)
