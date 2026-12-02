@@ -12,7 +12,7 @@ from django.utils import timezone
 from apps.core import crypto
 from apps.identity.models import User
 from apps.kyc.models import KycProfile, KycStatus
-from apps.kyc.services import open_verification
+from apps.kyc.services import mask_upi, open_verification
 
 _WIRE_STATUS = {
     KycStatus.NOT_STARTED: "pending",
@@ -68,19 +68,45 @@ def save_pan(*, user: User, pan: str) -> dict[str, Any]:
     return status_payload(user)
 
 
-def save_bank(*, user: User, account_number: str, ifsc: str, account_name: str) -> dict[str, Any]:
+def save_bank(
+    *,
+    user: User,
+    account_number: str = "",
+    ifsc: str = "",
+    account_name: str = "",
+    upi_id: str = "",
+    payout_method: str = "",
+) -> dict[str, Any]:
+    has_bank = bool(account_number and ifsc)
+    has_upi = bool(upi_id)
+    method = payout_method or ("bank_transfer" if has_bank else "upi")
     with transaction.atomic():
         kyc, _ = KycProfile.objects.select_for_update().get_or_create(user=user)
+        update_fields = ["payout_method", "bank_holder_name", "bank_verified"]
+        kyc.payout_method = method
         kyc.bank_holder_name = account_name
-        kyc.bank_account_last4 = account_number[-4:]
-        kyc.bank_account_ciphertext = crypto.encrypt(account_number, context=f"kyc.bank:{user.pk}")
-        kyc.bank_ifsc = ifsc
+        if has_bank:
+            kyc.bank_account_last4 = account_number[-4:]
+            kyc.bank_account_ciphertext = crypto.encrypt(account_number, context=f"kyc.bank:{user.pk}")
+            kyc.bank_ifsc = ifsc
+            update_fields.extend(["bank_account_last4", "bank_account_ciphertext", "bank_ifsc"])
+        elif method == "upi":
+            kyc.bank_account_last4 = ""
+            kyc.bank_account_ciphertext = ""
+            kyc.bank_ifsc = ""
+            update_fields.extend(["bank_account_last4", "bank_account_ciphertext", "bank_ifsc"])
+
+        if has_upi:
+            kyc.upi_id_masked = mask_upi(upi_id)
+            kyc.upi_id_ciphertext = crypto.encrypt(upi_id, context=f"kyc.upi:{user.pk}")
+            update_fields.extend(["upi_id_masked", "upi_id_ciphertext"])
+        elif method == "bank_transfer":
+            kyc.upi_id_masked = ""
+            kyc.upi_id_ciphertext = ""
+            update_fields.extend(["upi_id_masked", "upi_id_ciphertext"])
+
         kyc.bank_verified = False
-        _submit(
-            user,
-            kyc,
-            ["bank_holder_name", "bank_account_last4", "bank_account_ciphertext", "bank_ifsc", "bank_verified"],
-        )
+        _submit(user, kyc, update_fields)
     return status_payload(user)
 
 

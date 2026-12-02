@@ -40,12 +40,16 @@ PaymentSignatureInvalid = InvalidSignature
 
 
 def are_payments_configured() -> bool:
+    if not getattr(settings, "RAZORPAY_ENABLED", False):
+        return False
     key_id = getattr(settings, "RAZORPAY_KEY_ID", "") or ""
     secret = getattr(settings, "RAZORPAY_KEY_SECRET", "") or ""
     return bool(key_id) and bool(secret) and key_id not in _MOCK_KEYS and secret not in _MOCK_SECRETS
 
 
 def _secret(name: str) -> str:
+    if not getattr(settings, "RAZORPAY_ENABLED", False):
+        raise PaymentsNotConfigured
     value = getattr(settings, name, "") or ""
     if value in _PLACEHOLDER_SECRETS:
         raise PaymentsNotConfigured

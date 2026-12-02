@@ -1,4 +1,5 @@
 from datetime import date
+from typing import Any
 
 import pytest
 from django.utils import timezone
@@ -535,3 +536,120 @@ def test_kyc_submission_guarantees_creator_profile() -> None:
     res_data = resp.json()["data"]
     assert res_data["account"] == str(cr.id)
     assert res_data["profile"]["displayName"] == "Orphan Creator"
+
+
+def test_creator_kyc_submit_and_approve_without_pan(make_creator: Any) -> None:
+    import uuid
+
+    from apps.kyc.services import _name_check
+
+    # Calling _name_check without PAN name never emits a blocking failure
+    missing_pan_check = _name_check("", "Test Creator")
+    assert missing_pan_check["result"] == "warn"
+    assert missing_pan_check["blocking"] is False
+
+    admin_client, _ = _make_admin_client(role=AdminRole.TRUST_SAFETY)
+    creator = make_creator("Unverified Creator", approved=False, kyc=False)
+    creator.user.creator.dob = date(1998, 1, 1)
+    creator.user.creator.save()
+
+    up = Upload.objects.create(
+        owner=creator.user,
+        kind=UploadKind.KYC_DOCUMENT,
+        status=UploadStatus.READY,
+        declared_content_type="application/pdf",
+        declared_size=1024,
+        staging_key=f"staging/kyc/{creator.user.id}/{uuid.uuid4()}.pdf",
+        bucket="private",
+        storage_key=f"kyc/{creator.user.id}/id.pdf",
+        content_type="application/pdf",
+        size_bytes=1024,
+    )
+    assert (
+        creator.put("/v1/kyc/id/", {"idType": "aadhaar", "uploadId": str(up.id)}, format="json").status_code == 200
+    )
+    assert (
+        creator.put(
+            "/v1/kyc/bank/",
+            {"accountHolderName": creator.user.full_name, "accountNumber": "123456784321", "ifsc": "HDFC0001234"},
+            format="json",
+        ).status_code
+        == 200
+    )
+
+    sub_resp = creator.post("/v1/kyc/submit/")
+    assert sub_resp.status_code == 200, sub_resp.json()
+
+    vr = VerificationRequest.objects.get(user=creator.user)
+    assert not any(c.get("key") == "name_match" for c in vr.checks)
+    assert not any(c.get("blocking") is True for c in vr.checks)
+
+    approve_resp = admin_client.post(f"/v1/admin/verifications/{vr.id}/approve/")
+    assert approve_resp.status_code == 200, approve_resp.json()
+
+    vr.refresh_from_db()
+    assert vr.status == VerificationStatus.APPROVED
+    assert vr.kyc_profile.status == KycStatus.VERIFIED
+    assert vr.kyc_profile.pan_verified is False
+    assert vr.kyc_profile.bank_verified is True
+
+    creator.user.creator.refresh_from_db()
+    assert creator.user.creator.approval_status == "approved"
+
+
+def test_creator_kyc_upi_detail_and_approval(make_creator: Any) -> None:
+    import uuid
+
+    admin_client, _ = _make_admin_client(role=AdminRole.TRUST_SAFETY)
+    creator = make_creator("UPI Creator", approved=False, kyc=False)
+    creator.user.creator.dob = date(1998, 1, 1)
+    creator.user.creator.save()
+
+    up = Upload.objects.create(
+        owner=creator.user,
+        kind=UploadKind.KYC_DOCUMENT,
+        status=UploadStatus.READY,
+        declared_content_type="application/pdf",
+        declared_size=1024,
+        staging_key=f"staging/kyc/{creator.user.id}/{uuid.uuid4()}.pdf",
+        bucket="private",
+        storage_key=f"kyc/{creator.user.id}/id.pdf",
+        content_type="application/pdf",
+        size_bytes=1024,
+    )
+    assert (
+        creator.put("/v1/kyc/id/", {"idType": "aadhaar", "uploadId": str(up.id)}, format="json").status_code == 200
+    )
+    assert (
+        creator.put(
+            "/v1/kyc/bank/",
+            {"upiId": "creator.upi@okicici", "accountHolderName": "UPI Creator"},
+            format="json",
+        ).status_code
+        == 200
+    )
+    assert creator.post("/v1/kyc/submit/").status_code == 200
+
+    vr = VerificationRequest.objects.get(user=creator.user)
+    assert not any(c.get("blocking") is True for c in vr.checks)
+
+    detail_resp = admin_client.get(f"/v1/admin/verifications/{vr.id}/")
+    assert detail_resp.status_code == 200, detail_resp.json()
+    bank = detail_resp.json()["data"]["bank"]
+    assert bank["kind"] == "UPI"
+    assert bank["masked"] == "cr***@okicici"
+    assert bank["upiId"] == "cr***@okicici"
+    assert bank["holderName"] == "UPI Creator"
+    assert bank["ifsc"] is None
+    assert bank["payoutMethod"] == "upi"
+    assert bank["matchStatus"] == "pending"
+
+    approve_resp = admin_client.post(f"/v1/admin/verifications/{vr.id}/approve/")
+    assert approve_resp.status_code == 200, approve_resp.json()
+    vr.refresh_from_db()
+    assert vr.status == VerificationStatus.APPROVED
+    assert vr.kyc_profile.status == KycStatus.VERIFIED
+    assert vr.kyc_profile.bank_verified is True
+    assert vr.kyc_profile.pan_verified is False
+    creator.user.creator.refresh_from_db()
+    assert creator.user.creator.approval_status == "approved"

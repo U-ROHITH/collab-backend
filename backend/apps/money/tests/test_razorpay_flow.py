@@ -27,6 +27,7 @@ WEBHOOK_URL = "/v1/payments/webhook/"
 
 @pytest.fixture(autouse=True)
 def setup_razorpay_settings(settings: Any) -> None:
+    settings.RAZORPAY_ENABLED = True
     settings.RAZORPAY_KEY_ID = "rzp_test_collabmarketplace"
     settings.RAZORPAY_KEY_SECRET = KEY_SECRET
     settings.RAZORPAY_WEBHOOK_SECRET = WEBHOOK_SECRET
@@ -282,3 +283,35 @@ def test_webhook_rejects_invalid_signature(brand: APIClient) -> None:
     )
     assert resp.status_code == 400
     assert resp.json()["error"]["code"] == "INVALID_SIGNATURE"
+
+
+def test_razorpay_paused_when_disabled(settings: Any, brand: APIClient, creator: Any, package: Any) -> None:
+    from apps.money.signatures import are_payments_configured
+
+    order = _create_order(brand, creator, package)
+    settings.RAZORPAY_ENABLED = False
+    settings.RAZORPAY_KEY_ID = "rzp_live_abc123"
+    settings.RAZORPAY_KEY_SECRET = "live_secret_xyz789"
+
+    assert are_payments_configured() is False
+
+    chk_resp = brand.post(CHECKOUT_URL, {"orderId": str(order.pk)}, format="json")
+    assert chk_resp.status_code == 503
+    assert chk_resp.json()["error"]["code"] == "PAYMENTS_NOT_CONFIGURED"
+
+    ver_resp = brand.post(
+        VERIFY_URL,
+        {"razorpayOrderId": "order_1", "razorpayPaymentId": "pay_1", "razorpaySignature": "sig"},
+        format="json",
+    )
+    assert ver_resp.status_code == 503
+    assert ver_resp.json()["error"]["code"] == "PAYMENTS_NOT_CONFIGURED"
+
+    wh_resp = APIClient().post(
+        WEBHOOK_URL,
+        json.dumps({"event": "payment.captured", "payload": {}}).encode(),
+        content_type="application/json",
+        HTTP_X_RAZORPAY_SIGNATURE="sig",
+    )
+    assert wh_resp.status_code == 503
+    assert wh_resp.json()["error"]["code"] == "PAYMENTS_NOT_CONFIGURED"

@@ -65,7 +65,12 @@ class KycBankView(APIView):
         data.is_valid(raise_exception=True)
         v = data.validated_data
         kyc = services.save_bank(
-            user=request.user, holder_name=v["accountHolderName"], account_number=v["accountNumber"], ifsc=v["ifsc"]
+            user=request.user,
+            holder_name=v.get("accountHolderName", ""),
+            account_number=v.get("accountNumber", ""),
+            ifsc=v.get("ifsc", ""),
+            upi_id=v.get("upiId", ""),
+            payout_method=v.get("payoutMethod", ""),
         )
         return _out(kyc)
 
@@ -110,6 +115,11 @@ class BrandKycBankView(APIView):
         data.is_valid(raise_exception=True)
         v = data.validated_data
         payload = brand_kyc.save_bank(
-            user=request.user, account_number=v["accountNumber"], ifsc=v["ifsc"], account_name=v["accountName"]
+            user=request.user,
+            account_number=v.get("accountNumber", ""),
+            ifsc=v.get("ifsc", ""),
+            account_name=v.get("accountName", ""),
+            upi_id=v.get("upiId", ""),
+            payout_method=v.get("payoutMethod", ""),
         )
         return Response(payload)

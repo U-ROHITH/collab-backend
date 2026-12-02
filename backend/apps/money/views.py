@@ -21,7 +21,7 @@ from apps.money.serializers import (
     WithdrawalInput,
     WithdrawalOutput,
 )
-from apps.money.signatures import check_checkout_signature, check_webhook_signature
+from apps.money.signatures import PaymentsNotConfigured, check_checkout_signature, check_webhook_signature
 
 
 class CheckoutView(APIView):
@@ -30,6 +30,8 @@ class CheckoutView(APIView):
 
     @extend_schema(request=PaymentCheckoutInput, responses={201: CheckoutSessionOutput})
     def post(self, request: Request) -> Response:
+        if not getattr(settings, "RAZORPAY_ENABLED", False):
+            raise PaymentsNotConfigured()
         data = PaymentCheckoutInput(data=request.data)
         data.is_valid(raise_exception=True)
         validated = data.validated_data
@@ -117,6 +119,8 @@ class PaymentWebhookView(APIView):
     throttle_scope = "writes"
 
     def post(self, request: Request) -> Response:
+        if not getattr(settings, "RAZORPAY_ENABLED", False):
+            raise PaymentsNotConfigured()
         raw_body = request._request.body
         webhook_signature = request.headers.get("X-Razorpay-Signature", "")
         data = PaymentVerifyInput(data=request.data)
@@ -135,6 +139,8 @@ class PaymentVerifyView(APIView):
 
     @extend_schema(request=PaymentVerifyInput, responses={200: PaymentReceiptOutput})
     def post(self, request: Request) -> Response:
+        if not getattr(settings, "RAZORPAY_ENABLED", False):
+            raise PaymentsNotConfigured()
         raw_body = request._request.body  # read before DRF parses it: the webhook signature covers these bytes
         webhook_signature = request.headers.get("X-Razorpay-Signature", "")
         data = PaymentVerifyInput(data=request.data)

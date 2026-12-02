@@ -98,14 +98,52 @@ def save_id(*, user: User, id_type: str, upload_id: UUID) -> KycProfile:
         return _save_step(kyc, ["id_type", "id_document"])
 
 
-def save_bank(*, user: User, holder_name: str, account_number: str, ifsc: str) -> KycProfile:
+def mask_upi(upi: str) -> str:
+    upi = (upi or "").strip()
+    if "@" not in upi:
+        return "***" if upi else ""
+    local, domain = upi.split("@", 1)
+    prefix = local[:2] if len(local) > 2 else ""
+    return f"{prefix}***@{domain}"
+
+
+def save_bank(
+    *,
+    user: User,
+    holder_name: str = "",
+    account_number: str = "",
+    ifsc: str = "",
+    upi_id: str = "",
+    payout_method: str = "",
+) -> KycProfile:
+    has_bank = bool(account_number and ifsc)
+    has_upi = bool(upi_id)
+    method = payout_method or ("bank_transfer" if has_bank else "upi")
     with transaction.atomic():
         kyc = _locked_for_edit(user)
+        update_fields = ["payout_method", "bank_holder_name"]
+        kyc.payout_method = method
         kyc.bank_holder_name = holder_name
-        kyc.bank_account_last4 = account_number[-4:]
-        kyc.bank_account_ciphertext = crypto.encrypt(account_number, context=f"kyc.bank:{user.pk}")
-        kyc.bank_ifsc = ifsc
-        return _save_step(kyc, ["bank_holder_name", "bank_account_last4", "bank_account_ciphertext", "bank_ifsc"])
+        if has_bank:
+            kyc.bank_account_last4 = account_number[-4:]
+            kyc.bank_account_ciphertext = crypto.encrypt(account_number, context=f"kyc.bank:{user.pk}")
+            kyc.bank_ifsc = ifsc
+            update_fields.extend(["bank_account_last4", "bank_account_ciphertext", "bank_ifsc"])
+        elif method == "upi":
+            kyc.bank_account_last4 = ""
+            kyc.bank_account_ciphertext = ""
+            kyc.bank_ifsc = ""
+            update_fields.extend(["bank_account_last4", "bank_account_ciphertext", "bank_ifsc"])
+
+        if has_upi:
+            kyc.upi_id_masked = mask_upi(upi_id)
+            kyc.upi_id_ciphertext = crypto.encrypt(upi_id, context=f"kyc.upi:{user.pk}")
+            update_fields.extend(["upi_id_masked", "upi_id_ciphertext"])
+        elif method == "bank_transfer":
+            kyc.upi_id_masked = ""
+            kyc.upi_id_ciphertext = ""
+            update_fields.extend(["upi_id_masked", "upi_id_ciphertext"])
+        return _save_step(kyc, update_fields)
 
 
 _CHECK_LABELS = {
@@ -155,7 +193,7 @@ def _age_check(creator: Any) -> dict[str, Any]:
 
 def _name_check(pan_name: str, profile_name: str) -> dict[str, Any]:
     if not _norm(pan_name):
-        return _check("name_match", "fail", "Name on PAN is missing")
+        return _check("name_match", "warn", "Name on PAN is missing")
     if not _norm(profile_name):
         return _check("name_match", "warn", "Profile name is not set")
     if _similar(_norm(pan_name), _norm(profile_name)):
@@ -202,12 +240,16 @@ def run_automated_checks(user: User, kyc: KycProfile) -> list[dict[str, Any]]:
     checks = []
     if user.role == Role.CREATOR:
         checks.append(_age_check(getattr(user, "creator", None)))
-    checks.append(_name_check(pan_name, profile_name))
+    if kyc.pan_done or _norm(pan_name):
+        checks.append(_name_check(pan_name, profile_name))
     if user.role == Role.BRAND:
         checks += [_gstin_check(user, kyc, brand), _email_check(user, brand)]
     holder = (kyc.bank_holder_name or "").strip()
     if not _norm(holder):
-        checks.append(_check("bank_name_match", "fail", "Bank account holder name missing"))
+        if kyc.upi_done and not kyc.bank_account_ciphertext:
+            checks.append(_check("bank_name_match", "pass", f"UPI ID provided ({kyc.upi_id_masked})"))
+        else:
+            checks.append(_check("bank_name_match", "fail", "Bank account holder name missing"))
     elif _norm(pan_name):
         match = _similar(_norm(holder), _norm(pan_name))
         verb = "matches" if match else "differs from"
@@ -225,7 +267,7 @@ def submit(*, user: User) -> KycProfile:
 
     with transaction.atomic():
         kyc = _locked_for_edit(user)
-        steps = {"pan": kyc.pan_done, "id": kyc.id_done, "bank": kyc.bank_done}
+        steps = {"id": kyc.id_done, "bank": kyc.bank_done}
         missing = [name for name, done in steps.items() if not done]
         if missing:
             raise DomainError(f"Finish these steps first: {', '.join(missing)}.", code="KYC_INCOMPLETE")
@@ -422,6 +464,15 @@ def summary(kyc: KycProfile | None) -> dict[str, Any]:
             "message": k.review_message or (k.rejection_reason if k.status == KycStatus.REJECTED else None),
             "decidedAt": k.reviewed_at,
         }
+    bank_step: dict[str, Any] = {
+        "done": k.bank_done,
+        "payoutMethod": k.payout_method
+        or ("bank_transfer" if k.bank_account_ciphertext else ("upi" if k.upi_id_ciphertext else None)),
+        "accountHolderName": k.bank_holder_name or None,
+        "accountLast4": k.bank_account_last4 or None,
+        "ifsc": k.bank_ifsc or None,
+        "upiId": k.upi_id_masked or None,
+    }
     return {
         "status": k.status,
         "rejectionReason": k.rejection_reason or None,
@@ -429,12 +480,7 @@ def summary(kyc: KycProfile | None) -> dict[str, Any]:
         "steps": {
             "pan": {"done": k.pan_done, "nameOnPan": k.pan_name or None, "panLast4": k.pan_last4 or None},
             "id": {"done": k.id_done, "idType": k.id_type or None},
-            "bank": {
-                "done": k.bank_done,
-                "accountHolderName": k.bank_holder_name or None,
-                "accountLast4": k.bank_account_last4 or None,
-                "ifsc": k.bank_ifsc or None,
-            },
+            "bank": bank_step,
         },
         "review": review_data,
     }

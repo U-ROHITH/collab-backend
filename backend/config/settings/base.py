@@ -308,6 +308,7 @@ ORDER_POLICY = {
 PITCH_DECLINE_COOLDOWN_DAYS = int(env.int("PITCH_DECLINE_COOLDOWN_DAYS", default=15))
 
 # --- Razorpay / payments ----------------------------------------------------------------------
+RAZORPAY_ENABLED = env.bool("RAZORPAY_ENABLED", default=False)
 RAZORPAY_KEY_ID = env("RAZORPAY_KEY_ID", default="rzp_test_collabmarketplace")
 RAZORPAY_KEY_SECRET = env("RAZORPAY_KEY_SECRET", default="test_secret_collab")
 RAZORPAY_WEBHOOK_SECRET = env("RAZORPAY_WEBHOOK_SECRET", default="test_webhook_secret")

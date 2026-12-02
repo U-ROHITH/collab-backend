@@ -269,6 +269,11 @@ class AdminVerificationDetailOutput(serializers.ModelSerializer):
     def get_kyc(self, obj: VerificationRequest) -> dict[str, Any]:
         k = obj.kyc_profile
         doc_url = _signed_url_for_upload(k.id_document) if (k and k.id_document) else None
+        upi_masked = k.upi_id_masked or None
+        bank_kind = "UPI" if (k.payout_method == "upi" or (upi_masked and not k.bank_account_last4)) else "Bank"
+        bank_masked = (
+            upi_masked if bank_kind == "UPI" else (f"XXXXXX{k.bank_account_last4}" if k.bank_account_last4 else None)
+        )
 
         return {
             "pan": {
@@ -282,10 +287,13 @@ class AdminVerificationDetailOutput(serializers.ModelSerializer):
                 "url": doc_url,
             },
             "bank": {
+                "kind": bank_kind,
                 "holderName": k.bank_holder_name or None,
                 "last4": k.bank_account_last4 or None,
-                "masked": f"XXXXXX{k.bank_account_last4}" if k.bank_account_last4 else None,
+                "masked": bank_masked,
                 "ifsc": k.bank_ifsc or None,
+                "upiId": upi_masked,
+                "payoutMethod": k.payout_method or ("upi" if bank_kind == "UPI" else "bank_transfer"),
             },
         }
 
@@ -383,28 +391,42 @@ class AdminVerificationDetailOutput(serializers.ModelSerializer):
         bank_status = bank_check.get("result") if bank_check else ("pass" if k.bank_verified else "pending")
         u = obj.user
         from apps.creators.models import Creator
+        from apps.kyc.services import mask_upi
 
         c = getattr(u, "creator", None) or (Creator.objects.filter(user=u).first() if obj.kind == "creator" else None)
-        upi_id = None
-        payout_method = "bank_transfer"
+        upi_id = k.upi_id_masked or None
+        w = None
         if c:
             from apps.money.models import WithdrawalRequest
 
             w = WithdrawalRequest.objects.filter(creator=c).order_by("-created_at").first()
-            if w:
-                upi_id = getattr(w, "upi_id", None)
-                payout_method = getattr(w, "payout_method", "bank_transfer")
+            if not upi_id and w:
+                details = w.payout_details if isinstance(w.payout_details, dict) else {}
+                raw_upi = details.get("upiId") or details.get("upi_id") or details.get("vpa") or ""
+                if raw_upi:
+                    upi_id = mask_upi(str(raw_upi))
+
+        payout_method = k.payout_method or (
+            "bank_transfer"
+            if k.bank_account_ciphertext
+            else ("upi" if upi_id else (getattr(w, "payout_method", "bank_transfer") if w else "bank_transfer"))
+        )
+        kind = "UPI" if (payout_method == "upi" or (upi_id and not k.bank_account_last4)) else "Bank"
+        masked = upi_id if kind == "UPI" else (f"XXXXXX{k.bank_account_last4}" if k.bank_account_last4 else None)
         return {
+            "kind": kind,
+            "holder": k.bank_holder_name or None,
             "holderName": k.bank_holder_name or None,
             "accountHolder": k.bank_holder_name or None,
             "last4": k.bank_account_last4 or None,
             "accountNumber": f"XXXXXX{k.bank_account_last4}" if k.bank_account_last4 else None,
-            "masked": f"XXXXXX{k.bank_account_last4}" if k.bank_account_last4 else None,
+            "masked": masked,
             "ifsc": k.bank_ifsc or None,
             "upiId": upi_id,
             "payoutMethod": payout_method,
             "verified": k.bank_verified,
             "matchStatus": bank_status,
+            "match": bank_status,
             "status": bank_status,
         }
 

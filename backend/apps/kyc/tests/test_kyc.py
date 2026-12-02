@@ -64,9 +64,11 @@ def test_full_flow_masks_and_encrypts(new_creator: APIClient) -> None:
     body = new_creator.get("/v1/kyc/").json()["data"]
     assert body["steps"]["bank"] == {
         "done": True,
+        "payoutMethod": "bank_transfer",
         "accountHolderName": "Ananya Rao",
         "accountLast4": "9012",
         "ifsc": "HDFC0001234",
+        "upiId": None,
     }
     raw = str(new_creator.get("/v1/kyc/").content)
     assert "ABCDE1234F" not in raw and "123456789012" not in raw
@@ -90,6 +92,55 @@ def test_submit_requires_all_steps(new_creator: APIClient) -> None:
     assert "id, bank" in resp.json()["error"]["message"]
 
 
+def test_submit_succeeds_without_pan(new_creator: APIClient) -> None:
+    doc = _doc(new_creator.user)
+    id_resp = new_creator.put("/v1/kyc/id/", {"idType": "aadhaar", "uploadId": str(doc.pk)}, format="json")
+    assert id_resp.status_code == 200
+
+    # Missing bank still blocks with KYC_INCOMPLETE, without asking for PAN
+    incomplete = new_creator.post("/v1/kyc/submit/")
+    assert incomplete.status_code == 422
+    assert incomplete.json()["error"]["code"] == "KYC_INCOMPLETE"
+    assert incomplete.json()["error"]["message"] == "Finish these steps first: bank."
+
+    assert new_creator.put("/v1/kyc/bank/", BANK, format="json").status_code == 200
+    submitted = new_creator.post("/v1/kyc/submit/")
+    assert submitted.status_code == 200, submitted.json()
+    data = submitted.json()["data"]
+    assert data["status"] == "pending"
+    assert data["submittedAt"] is not None
+    assert data["steps"]["pan"] == {"done": False, "nameOnPan": None, "panLast4": None}
+    assert data["steps"]["id"]["done"] is True
+    assert data["steps"]["bank"]["done"] is True
+
+
+def test_upi_kyc_encrypts_masks_and_submits_without_bank_account(new_creator: APIClient) -> None:
+    doc = _doc(new_creator.user)
+    id_resp = new_creator.put("/v1/kyc/id/", {"idType": "aadhaar", "uploadId": str(doc.pk)}, format="json")
+    assert id_resp.status_code == 200
+
+    upi_resp = new_creator.put("/v1/kyc/bank/", {"upiId": "ananya.rao@okicici"}, format="json")
+    assert upi_resp.status_code == 200, upi_resp.json()
+    assert "ananya.rao@okicici" not in str(upi_resp.content)
+    bank_step = upi_resp.json()["data"]["steps"]["bank"]
+    assert bank_step == {
+        "done": True,
+        "payoutMethod": "upi",
+        "accountHolderName": None,
+        "accountLast4": None,
+        "ifsc": None,
+        "upiId": "an***@okicici",
+    }
+
+    kyc = KycProfile.objects.get(user=new_creator.user)
+    assert "ananya.rao@okicici" not in kyc.upi_id_ciphertext
+    assert crypto.decrypt(kyc.upi_id_ciphertext, context=f"kyc.upi:{kyc.user_id}") == "ananya.rao@okicici"
+
+    submitted = new_creator.post("/v1/kyc/submit/")
+    assert submitted.status_code == 200, submitted.json()
+    assert submitted.json()["data"]["status"] == "pending"
+
+
 @pytest.mark.parametrize(
     ("path", "body"),
     [
@@ -97,6 +148,7 @@ def test_submit_requires_all_steps(new_creator: APIClient) -> None:
         ("/v1/kyc/pan/", {"pan": "ABCDE1234F", "nameOnPan": "x", "extra": 1}),
         ("/v1/kyc/bank/", {**BANK, "accountNumber": "12ab"}),
         ("/v1/kyc/bank/", {**BANK, "ifsc": "HDFC1001234"}),
+        ("/v1/kyc/bank/", {"upiId": "invalid-upi"}),
         ("/v1/kyc/id/", {"idType": "ration_card", "uploadId": "01a1bf0b-3478-7e53-a1a5-d8e538dbe7bc"}),
     ],
 )

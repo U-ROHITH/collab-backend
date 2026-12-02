@@ -23,6 +23,7 @@ CHECKOUT = "/v1/checkout/"
 
 @pytest.fixture(autouse=True)
 def razorpay_secret(settings: Any) -> None:
+    settings.RAZORPAY_ENABLED = True
     settings.RAZORPAY_KEY_SECRET = KEY_SECRET
 
 
