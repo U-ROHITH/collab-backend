@@ -3,12 +3,11 @@ from typing import Any
 
 from rest_framework import serializers
 
-from apps.core.serializers import StrictSerializer
+from apps.core.serializers import StrictSerializer, normalize_upi_id
 from apps.kyc.models import IdType
 
 _PAN = re.compile(r"^[A-Z]{5}\d{4}[A-Z]$")
 _IFSC = re.compile(r"^[A-Z]{4}0[A-Z0-9]{6}$")
-_UPI = re.compile(r"^[\w.\-_]{2,256}@[a-zA-Z]{2,64}$")
 
 
 class PanInput(StrictSerializer):
@@ -36,10 +35,7 @@ def _validate_ifsc_optional(value: str) -> str:
 
 
 def _validate_upi_optional(value: str) -> str:
-    value = value.strip()
-    if value and not _UPI.match(value):
-        raise serializers.ValidationError("Enter a valid UPI ID (e.g. name@okicici).")
-    return value
+    return normalize_upi_id(value)
 
 
 def _validate_bank_or_upi(attrs: dict[str, Any], *, holder_field: str) -> dict[str, Any]:

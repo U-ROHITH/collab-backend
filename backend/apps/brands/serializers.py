@@ -6,7 +6,7 @@ from django.core.validators import URLValidator
 from rest_framework import serializers
 
 from apps.brands.models import Brand, BrandList, CartItem
-from apps.core.media import sign_media_url
+from apps.core.media import clean_submitted_media_url, sign_media_url
 from apps.core.serializers import StrictSerializer, UsageRightsSerializer
 from apps.creators.serializers import CreatorCardOutput, PackageOutput
 
@@ -116,9 +116,9 @@ class BrandInput(StrictSerializer):
     stateCode = serializers.CharField(max_length=10, required=False, allow_blank=True)  # noqa: N815
     billingAddress = serializers.JSONField(required=False)  # noqa: N815
     billingEmail = serializers.EmailField(required=False, allow_blank=True, allow_null=True)  # noqa: N815
-    logoUrl = serializers.CharField(max_length=600, required=False, allow_blank=True, allow_null=True)  # noqa: N815
-    logo = serializers.CharField(max_length=600, required=False, allow_blank=True, allow_null=True)
-    avatarUrl = serializers.CharField(max_length=600, required=False, allow_blank=True, allow_null=True)  # noqa: N815
+    logoUrl = serializers.CharField(max_length=2000, required=False, allow_blank=True, allow_null=True)  # noqa: N815
+    logo = serializers.CharField(max_length=2000, required=False, allow_blank=True, allow_null=True)
+    avatarUrl = serializers.CharField(max_length=2000, required=False, allow_blank=True, allow_null=True)  # noqa: N815
     logoUploadId = serializers.UUIDField(required=False, allow_null=True)  # noqa: N815
     companyPan = serializers.CharField(max_length=10, required=False, allow_blank=True)  # noqa: N815
     cin = serializers.CharField(max_length=21, required=False, allow_blank=True)
@@ -155,6 +155,15 @@ class BrandInput(StrictSerializer):
         from apps.identity.services import normalize_phone
 
         return normalize_phone(value or "")
+
+    def validate_logoUrl(self, value: str | None) -> str:  # noqa: N802
+        return clean_submitted_media_url(value)
+
+    def validate_logo(self, value: str | None) -> str:
+        return clean_submitted_media_url(value)
+
+    def validate_avatarUrl(self, value: str | None) -> str:  # noqa: N802
+        return clean_submitted_media_url(value)
 
     def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
         user = self.context.get("user")

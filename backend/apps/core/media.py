@@ -4,7 +4,7 @@ import base64
 import hashlib
 import hmac
 import time
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlparse
 
 from django.conf import settings
 
@@ -91,3 +91,66 @@ def verify_signed_media(*, encoded_target: str, exp_raw: str, sig: str, now: int
     if target is None:
         raise MediaSignatureError("Invalid media target.", code="MEDIA_TARGET_INVALID", status_code=400)
     return target, remaining
+
+
+def unwrap_signed_media_url(raw_url: str) -> str | None:
+    """If raw_url is our own HMAC-signed /v1/media/signed/?... URL, verify signature and return the underlying URL.
+
+    Returns None when raw_url is not a /v1/media/signed/ URL. Raises MediaSignatureError if tampered or malformed.
+    """
+    parsed = urlparse((raw_url or "").strip())
+    if parsed.path.rstrip("/") != "/v1/media/signed":
+        return None
+    params = parse_qs(parsed.query)
+    encoded = (params.get("u") or [""])[0]
+    exp_raw = (params.get("exp") or [""])[0]
+    sig = (params.get("sig") or [""])[0]
+    if not encoded or not exp_raw or not sig:
+        raise MediaSignatureError("Invalid signed media URL.", code="MEDIA_SIGNATURE_INVALID", status_code=403)
+    try:
+        exp = int(exp_raw)
+    except ValueError:
+        raise MediaSignatureError(
+            "Invalid media expiration timestamp.", code="MEDIA_SIGNATURE_INVALID", status_code=403
+        ) from None
+    expected = _compute_sig(encoded, exp)
+    if not hmac.compare_digest(expected, sig):
+        raise MediaSignatureError(
+            "Invalid or tampered media signature.", code="MEDIA_SIGNATURE_INVALID", status_code=403
+        )
+    target = decode_signed_target(encoded)
+    if target is None:
+        raise MediaSignatureError("Invalid media target.", code="MEDIA_TARGET_INVALID", status_code=400)
+    return target
+
+
+def clean_submitted_media_url(value: str | None, *, max_length: int = 500) -> str:
+    """Validate and unwrap an avatar/logo URL from PATCH input (https:// or signed /v1/media/signed/)."""
+    from django.core.exceptions import ValidationError as DjangoValidationError
+    from django.core.validators import URLValidator
+    from rest_framework import serializers
+
+    if not value:
+        return ""
+    cleaned = value.strip()
+    if not cleaned:
+        return ""
+    try:
+        unwrapped = unwrap_signed_media_url(cleaned)
+    except MediaSignatureError:
+        raise serializers.ValidationError("Invalid signed image URL.") from None
+    if unwrapped is not None:
+        if len(unwrapped) > max_length:
+            raise serializers.ValidationError(f"Ensure this value has at most {max_length} characters.")
+        try:
+            URLValidator(schemes=["https", "http"])(unwrapped)
+        except DjangoValidationError:
+            raise serializers.ValidationError("Use an https:// image URL.") from None
+        return unwrapped
+    if len(cleaned) > max_length:
+        raise serializers.ValidationError(f"Ensure this value has at most {max_length} characters.")
+    try:
+        URLValidator(schemes=["https"])(cleaned)
+    except DjangoValidationError:
+        raise serializers.ValidationError("Use an https:// image URL.") from None
+    return cleaned

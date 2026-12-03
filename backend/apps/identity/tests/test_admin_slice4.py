@@ -749,14 +749,15 @@ def test_required_phone_on_phoneless_profiles_super_admin_visibility_and_privacy
 
     sa_client, _ = _make_admin_client(role=AdminRole.SUPER_ADMIN)
 
-    # 1. Google/email-OTP creator & brand without user.phone cannot save /creators/me/, /brands/me/, or /auth/me/
+    # 1. Google/email-OTP creator without user.phone can complete creator /setup steps without phone,
+    # while brands and /auth/me/ enforce phone when missing and setting a valid +91 phone works everywhere
     g_creator_u = User.objects.create_user(email="gcreator@example.com")
     complete_signup(user=g_creator_u, role=Role.CREATOR, full_name="G Creator", display_name="G Creator")
     g_creator_c = APIClient()
     g_creator_c.credentials(HTTP_AUTHORIZATION=f"Bearer {issue_tokens(g_creator_u).access}")
 
-    c_miss = g_creator_c.patch("/v1/creators/me/", {"bio": "No phone yet"}, format="json")
-    assert c_miss.status_code == 400 and "phone" in c_miss.json()["error"]["details"]
+    c_step = g_creator_c.patch("/v1/creators/me/", {"bio": "No phone yet", "upiId": "gcreator@ybl"}, format="json")
+    assert c_step.status_code == 200 and c_step.json()["data"]["upiId"] == "gcreator@ybl"
     me_miss = g_creator_c.patch("/v1/auth/me/", {"fullName": "Updated"}, format="json")
     assert me_miss.status_code == 400 and "phone" in me_miss.json()["error"]["details"]
 

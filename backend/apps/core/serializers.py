@@ -8,6 +8,19 @@ from rest_framework import serializers
 
 UTR_RE = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
 UTR_12_DIGITS_RE = re.compile(r"^\d{12}$")
+UPI_VPA_RE = re.compile(r"^[a-zA-Z0-9._-]{2,256}@[a-zA-Z0-9.-]{2,64}$")
+
+
+def normalize_upi_id(value: Any, *, required: bool = False) -> str:
+    """Trim whitespace, normalize case, and validate a UPI VPA."""
+    cleaned = str(value or "").strip().lower()
+    if not cleaned:
+        if required:
+            raise serializers.ValidationError("Enter a valid UPI ID (e.g. name@okicici).")
+        return ""
+    if not UPI_VPA_RE.fullmatch(cleaned):
+        raise serializers.ValidationError("Enter a valid UPI ID (e.g. name@okicici).")
+    return cleaned
 
 
 def normalize_utr(value: Any) -> str:

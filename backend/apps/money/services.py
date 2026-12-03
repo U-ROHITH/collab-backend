@@ -1,5 +1,4 @@
 import logging
-import re
 import secrets
 import uuid
 from typing import Any
@@ -14,6 +13,7 @@ from django.utils import timezone
 from apps.brands.models import Brand, CartItem
 from apps.brands.services import checkout_cart
 from apps.core.exceptions import Conflict, DomainError, NotFound
+from apps.core.serializers import UPI_VPA_RE
 from apps.creators.models import Creator, CreatorPackage
 from apps.identity.models import User, UserStatus
 from apps.money.models import (
@@ -29,8 +29,6 @@ from apps.orders import services as order_services
 from apps.orders.models import Order, OrderStatus
 
 logger = logging.getLogger(__name__)
-
-UPI_REGEX = r"^[\w\.\-_]{2,256}@[a-zA-Z]{2,64}$"
 
 
 def create_razorpay_order(*, amount_paise: int, receipt_id: str, order_id: str) -> str:
@@ -348,10 +346,10 @@ def request_withdrawal(
         raise DomainError("Invalid payout method. Choose 'upi' or 'bank_transfer'.", code="INVALID_PAYOUT_METHOD")
 
     if payout_method == "upi":
-        upi_id = payout_details.get("upiId") or payout_details.get("upi_id") or ""
-        if not upi_id or not re.match(UPI_REGEX, upi_id.strip()):
+        upi_id = (payout_details.get("upiId") or payout_details.get("upi_id") or "").strip().lower()
+        if not upi_id or not UPI_VPA_RE.fullmatch(upi_id):
             raise DomainError("Enter a valid UPI ID (e.g., name@bank).", code="INVALID_UPI_ID")
-        payout_details["upiId"] = upi_id.strip()
+        payout_details["upiId"] = upi_id
 
     elif payout_method == "bank_transfer":
         acc = payout_details.get("accountNumber") or payout_details.get("account_number") or ""

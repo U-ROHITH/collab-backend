@@ -1,19 +1,15 @@
-import re
 from typing import Any
 
-from django.core.exceptions import ValidationError as DjangoValidationError
-from django.core.validators import URLValidator
 from drf_spectacular.extensions import OpenApiSerializerFieldExtension
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
-from apps.core.media import sign_media_url
-from apps.core.serializers import MoneyField, StrictSerializer
+from apps.core.media import clean_submitted_media_url, sign_media_url
+from apps.core.serializers import MoneyField, StrictSerializer, normalize_upi_id
 from apps.creators.models import Creator, CreatorPackage, Platform, RepliesWithin, replies_within_label
 
 STATS_PLATFORMS = ("instagram", "youtube")
 STAT_KEYS = ("followersCount", "engagementRate", "avgViews")
-_UPI = re.compile(r"^[\w.\-_]{2,256}@[a-zA-Z]{2,64}$")
 
 
 def money(paise: int | None) -> dict[str, Any] | None:
@@ -442,8 +438,8 @@ class CreatorProfileInput(StrictSerializer):
     dob = serializers.DateField(required=False, allow_null=True)
     gender = serializers.CharField(max_length=40, required=False, allow_blank=True)
     phone = serializers.CharField(max_length=20, required=False, allow_blank=True, allow_null=True)
-    avatarUrl = serializers.CharField(max_length=500, required=False, allow_blank=True, allow_null=True)  # noqa: N815
-    avatar = serializers.CharField(max_length=500, required=False, allow_blank=True, allow_null=True)
+    avatarUrl = serializers.CharField(max_length=2000, required=False, allow_blank=True, allow_null=True)  # noqa: N815
+    avatar = serializers.CharField(max_length=2000, required=False, allow_blank=True, allow_null=True)
     avatarUploadId = serializers.UUIDField(required=False, allow_null=True)  # noqa: N815
     upiId = serializers.CharField(max_length=320, required=False, allow_blank=True, allow_null=True)  # noqa: N815
     followerCount = FormIntegerField(min_value=0, max_value=2_000_000_000, required=False, allow_null=True)  # noqa: N815
@@ -457,15 +453,8 @@ class CreatorProfileInput(StrictSerializer):
     )
 
     def _clean_avatar(self, value: str | None) -> str:
-        """null or "" removes the photo. Otherwise an https URL: it's shown to everyone as an image/link."""
-        if not value:
-            return ""
-        value = value.strip()
-        try:
-            URLValidator(schemes=["https"])(value)
-        except DjangoValidationError:
-            raise serializers.ValidationError("Use an https:// image URL.") from None
-        return value
+        """null or "" removes the photo. Signed /v1/media/signed/ URLs unwrap to their verified source URL."""
+        return clean_submitted_media_url(value)
 
     def validate_avatarUrl(self, value: str | None) -> str:  # noqa: N802
         return self._clean_avatar(value)
@@ -473,28 +462,26 @@ class CreatorProfileInput(StrictSerializer):
     def validate_avatar(self, value: str | None) -> str:
         return self._clean_avatar(value)
 
-    def validate_phone(self, value: str | None) -> str:
+    def validate_phone(self, value: str | None) -> str | None:
         from apps.identity.services import normalize_phone
 
-        return normalize_phone(value or "")
+        raw = (value or "").strip()
+        user = self.context.get("user")
+        # Allow phoneless onboarding users (e.g. Google/email-OTP in /setup) to submit empty phone,
+        # while still preventing users who already have a phone from clearing it.
+        if not raw and user is not None and not getattr(user, "phone", None):
+            return None
+        return normalize_phone(raw)
 
     def validate_upiId(self, value: str | None) -> str:  # noqa: N802
-        if not value:
-            return ""
-        val = value.strip()
-        if not val:
-            return ""
-        if not _UPI.match(val):
-            raise serializers.ValidationError("Enter a valid UPI ID (e.g. name@okicici).")
-        return val
+        return normalize_upi_id(value)
 
     def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
         city, region = attrs.get("city"), attrs.get("region")
         if city is not None and region is not None and len(f"{city.strip()}, {region.strip()}") > 80:
             raise serializers.ValidationError({"location": ["City and region together must be under 80 characters."]})
-        user = self.context.get("user")
-        if user is not None and not getattr(user, "phone", None) and "phone" not in attrs:
-            raise serializers.ValidationError({"phone": ["Mobile number is required."]})
+        if attrs.get("phone") is None and "phone" in attrs:
+            attrs.pop("phone")
         return attrs
 
 
