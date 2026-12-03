@@ -251,9 +251,17 @@ def _open_campaign_for_bidding(campaign_id: UUID) -> Campaign:
     return campaign
 
 
+def _check_bid_price(campaign: Campaign, price_paise: int | None) -> None:
+    if price_paise is not None and campaign.budget_max_paise is not None and price_paise > campaign.budget_max_paise:
+        from rest_framework.exceptions import ValidationError
+
+        raise ValidationError({"price": ["Bid price cannot exceed the campaign's maximum budget."]})
+
+
 def create_bid(*, creator: Creator, campaign_id: UUID, data: dict[str, Any]) -> Bid:
     campaign = _open_campaign_for_bidding(campaign_id)
     fields = {_BID_FIELDS[k]: v for k, v in data.items()}
+    _check_bid_price(campaign, fields.get("price_paise"))
     try:
         with transaction.atomic():
             existing = (
@@ -286,14 +294,15 @@ def create_bid(*, creator: Creator, campaign_id: UUID, data: dict[str, Any]) -> 
 
 
 def update_bid(*, creator: Creator, campaign_id: UUID, bid_id: UUID, data: dict[str, Any]) -> Bid:
-    _open_campaign_for_bidding(campaign_id)
+    campaign = _open_campaign_for_bidding(campaign_id)
+    changes = {_BID_FIELDS[k]: v for k, v in data.items()}
+    _check_bid_price(campaign, changes.get("price_paise"))
     with transaction.atomic():
         bid = Bid.objects.select_for_update().filter(pk=bid_id, campaign_id=campaign_id, creator=creator).first()
         if bid is None:
             raise NotFound()
         if bid.status != BidStatus.PENDING:
             raise Conflict("Only pending bids can be changed.", code="BID_NOT_PENDING")
-        changes = {_BID_FIELDS[k]: v for k, v in data.items()}
         for field, value in changes.items():
             setattr(bid, field, value)
         bid.version = F("version") + 1

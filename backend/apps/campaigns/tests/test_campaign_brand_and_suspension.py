@@ -1,4 +1,5 @@
 from datetime import timedelta
+from typing import Any
 
 import pytest
 from django.utils import timezone
@@ -185,4 +186,61 @@ def test_creator_can_rebid_after_withdrawing_bid(brand_owner: User, creator_user
     resp_dup2 = creator_client.post(f"/v1/campaigns/{campaign.id}/bids/", new_bid_payload, format="json")
     assert resp_dup2.status_code == 409
     assert resp_dup2.json()["error"]["code"] == "BID_EXISTS"
+
+
+def test_bid_cannot_exceed_campaign_budget_max(
+    brand_owner: User, creator_user: User, make_creator: Any
+) -> None:
+    brand = brand_owner.brand
+    campaign = Campaign.objects.create(
+        brand=brand,
+        title="Budget Cap Collab",
+        brief="Respect budgetMax",
+        platform="instagram",
+        deliverables="1 Reel",
+        budget_min_paise=500_000,
+        budget_max_paise=1_000_000,
+        closes_at=timezone.now() + timedelta(days=7),
+        status=CampaignStatus.OPEN,
+        moderation_status=ModerationStatus.LIVE,
+    )
+
+    creator_client = APIClient()
+    creator_client.credentials(HTTP_AUTHORIZATION=f"Bearer {issue_tokens(creator_user).access}")
+
+    # price > budgetMax -> 400 VALIDATION_ERROR on price
+    over = creator_client.post(
+        f"/v1/campaigns/{campaign.id}/bids/",
+        {"price": 1_000_001, "message": "Too high", "deliveryDays": 5},
+        format="json",
+    )
+    assert over.status_code == 400
+    assert over.json()["error"]["code"] == "VALIDATION_ERROR"
+    assert "price" in over.json()["error"]["details"]
+
+    # price == budgetMax -> 201 Created
+    exact = creator_client.post(
+        f"/v1/campaigns/{campaign.id}/bids/",
+        {"price": 1_000_000, "message": "Exact cap", "deliveryDays": 5},
+        format="json",
+    )
+    assert exact.status_code == 201, exact.json()
+    bid_id = exact.json()["data"]["id"]
+
+    # PATCH with price > budgetMax is also refused with 400 on price
+    patch_over = creator_client.patch(
+        f"/v1/campaigns/{campaign.id}/bids/{bid_id}/",
+        {"price": 1_200_000},
+        format="json",
+    )
+    assert patch_over.status_code == 400 and "price" in patch_over.json()["error"]["details"]
+
+    # price < budgetMax -> 201 Created
+    second_creator = make_creator("Under Budget Creator")
+    under = second_creator.post(
+        f"/v1/campaigns/{campaign.id}/bids/",
+        {"price": 750_000, "message": "Under cap", "deliveryDays": 4},
+        format="json",
+    )
+    assert under.status_code == 201, under.json()
 
