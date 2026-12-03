@@ -234,23 +234,24 @@ def _assert_kyc_required(resp: Any) -> None:
     assert resp.json()["error"]["code"] == "KYC_REQUIRED"
 
 
-def test_creator_kyc_enforced_by_default_while_brands_remain_optional(
+def test_no_kyc_enforced_by_default_for_creators_or_brands(
     make_brand: Any, make_creator: Any, campaign_payload: dict[str, Any], package: Any, settings: Any
 ) -> None:
+    """Neither creator nor brand KYC is enforced by default; all read, pitch, bid, offer, and order flows succeed."""
     settings.RAZORPAY_ENABLED = True
     brand, creator = make_brand("Verified"), make_creator("Verified Creator")
     new_brand, new_creator = make_brand("Unverified", kyc=False), make_creator("Unverified C", kyc=False)
     unapproved_creator = make_creator("Pending C", approved=False, kyc=False)
+    assert services.is_kyc_enforced(new_brand.user) is False
+    assert services.is_kyc_enforced(new_creator.user) is False
     campaign = brand.post("/v1/campaigns/", campaign_payload, format="json").json()["data"]
 
-    # Brand KYC is optional by default: unverified brands can publish, edit, send offers, hire from bids, and checkout
+    # Unverified brands can publish, edit, send offers, hire from bids, and checkout
     new_camp = new_brand.post("/v1/campaigns/", campaign_payload, format="json")
     assert new_camp.status_code == 201
+    new_camp_id = new_camp.json()["data"]["id"]
     assert (
-        new_brand.patch(
-            f"/v1/campaigns/{new_camp.json()['data']['id']}/", {"title": "Edited Collab"}, format="json"
-        ).status_code
-        == 200
+        new_brand.patch(f"/v1/campaigns/{new_camp_id}/", {"title": "Edited Collab"}, format="json").status_code == 200
     )
     offer = {
         "creatorId": str(creator.user.creator.id),
@@ -270,29 +271,47 @@ def test_creator_kyc_enforced_by_default_while_brands_remain_optional(
         == 201
     )
 
-    # Creator KYC is enforced by default (before approval/visibility checks): always 403 KYC_REQUIRED
+    # Unverified approved creators can list/view live campaigns, bid, pitch, and accept/decline offers
+    listed = new_creator.get("/v1/campaigns/")
+    assert listed.status_code == 200
+    listed_ids = {item["id"] for item in listed.json()["data"]}
+    assert {campaign["id"], new_camp_id}.issubset(listed_ids)
+    assert new_creator.get(f"/v1/campaigns/{campaign['id']}/").status_code == 200
+    assert new_creator.get(f"/v1/campaigns/{new_camp_id}/").status_code == 200
+
     bid = {"price": 800_000, "message": "hi", "deliveryDays": 5}
     pitch = {"message": "Hi team, I would love to collaborate on your festive campaign!"}
-    _assert_kyc_required(new_creator.post(f"/v1/campaigns/{campaign['id']}/bids/", bid, format="json"))
-    _assert_kyc_required(unapproved_creator.post(f"/v1/campaigns/{campaign['id']}/bids/", bid, format="json"))
-    _assert_kyc_required(new_creator.post(f"/v1/brands/{brand.user.brand.id}/pitches/", pitch, format="json"))
-    _assert_kyc_required(unapproved_creator.post(f"/v1/brands/{brand.user.brand.id}/pitches/", pitch, format="json"))
-
-    # Verified brand sends an offer: unverified creator can decline, but accepting returns 403 KYC_REQUIRED
-    sent = brand.post("/v1/offers/", {**offer, "creatorId": str(new_creator.user.creator.id)}, format="json")
-    assert sent.status_code == 201, sent.json()
-    oid = sent.json()["data"]["id"]
-    _assert_kyc_required(new_creator.patch(f"/v1/creators/me/offers/{oid}/", {"status": "accepted"}, format="json"))
-    declined = new_creator.patch(f"/v1/creators/me/offers/{oid}/", {"status": "rejected"}, format="json")
-    assert declined.status_code == 200
-
-    # Verified creator passes every gate, and unverified brand can select their bid
-    verified_bid = new_brand.post(f"/v1/campaigns/{new_camp.json()['data']['id']}/bids/", bid, format="json")
-    assert verified_bid.status_code == 404  # brand cannot bid
-    c_bid = creator.post(f"/v1/campaigns/{new_camp.json()['data']['id']}/bids/", bid, format="json")
+    c_bid = new_creator.post(f"/v1/campaigns/{new_camp_id}/bids/", bid, format="json")
     assert c_bid.status_code == 201
-    hire = new_brand.post(f"/v1/campaigns/{new_camp.json()['data']['id']}/bids/{c_bid.json()['data']['id']}/select/")
-    assert hire.status_code == 201, hire.json()
+    assert new_creator.post(f"/v1/brands/{brand.user.brand.id}/pitches/", pitch, format="json").status_code == 201
+
+    # Unapproved creators are still gated by creator approval (404 / 403 PERMISSION_DENIED), never KYC_REQUIRED
+    unapproved_bid = unapproved_creator.post(f"/v1/campaigns/{campaign['id']}/bids/", bid, format="json")
+    assert unapproved_bid.status_code == 404
+    unapproved_pitch = unapproved_creator.post(f"/v1/brands/{brand.user.brand.id}/pitches/", pitch, format="json")
+    assert unapproved_pitch.status_code == 403
+    assert unapproved_pitch.json()["error"]["code"] != "KYC_REQUIRED"
+
+    # Unverified creator can accept and decline offers without KYC
+    sent_accept = brand.post("/v1/offers/", {**offer, "creatorId": str(new_creator.user.creator.id)}, format="json")
+    assert sent_accept.status_code == 201, sent_accept.json()
+    assert (
+        new_creator.patch(
+            f"/v1/creators/me/offers/{sent_accept.json()['data']['id']}/", {"status": "accepted"}, format="json"
+        ).status_code
+        == 200
+    )
+    sent_reject = brand.post("/v1/offers/", {**offer, "creatorId": str(new_creator.user.creator.id)}, format="json")
+    assert sent_reject.status_code == 201
+    assert (
+        new_creator.patch(
+            f"/v1/creators/me/offers/{sent_reject.json()['data']['id']}/", {"status": "rejected"}, format="json"
+        ).status_code
+        == 200
+    )
+
+    # Unverified brand can select unverified creator's bid and create an order
+    assert new_brand.post(f"/v1/campaigns/{new_camp_id}/bids/{c_bid.json()['data']['id']}/select/").status_code == 201
 
 
 def test_kill_switch(make_brand: Any, campaign_payload: dict[str, Any]) -> None:
@@ -305,14 +324,13 @@ def test_kill_switch(make_brand: Any, campaign_payload: dict[str, Any]) -> None:
 def test_single_kyc_toggle_gates_all_actions_when_enabled_and_allows_campaign_edit(
     make_brand: Any, make_creator: Any, campaign_payload: dict[str, Any], package: Any, settings: Any
 ) -> None:
-    """Global KYC_ENFORCED / REQUIRE_KYC override disables all KYC checks when False and enforces both roles when True;
-    editing a live campaign (PATCH /v1/campaigns/{id}/) never returns KYC_REQUIRED."""
+    """Global REQUIRE_KYC / KYC_ENFORCED disables all checks when False and enforces both roles when True;
+    editing a live campaign (PATCH /v1/campaigns/{id}/) and viewing campaigns never return KYC_REQUIRED."""
     settings.RAZORPAY_ENABLED = True
     brand = make_brand("NotStarted Brand", kyc=False)
     verified_brand = make_brand("Verified Brand")
     creator = make_creator("NotStarted Creator", kyc=False)
 
-    # Create a campaign as unverified brand (brand KYC off by default)
     camp = brand.post("/v1/campaigns/", campaign_payload, format="json").json()["data"]
     verified_camp = verified_brand.post("/v1/campaigns/", campaign_payload, format="json").json()["data"]
     verified_bid = (
@@ -324,50 +342,50 @@ def test_single_kyc_toggle_gates_all_actions_when_enabled_and_allows_campaign_ed
         )
         .json()["data"]
     )
+    offer_payload = {
+        "creatorId": str(creator.user.creator.id),
+        "deliverable": "1 Reel",
+        "budget": 500_000,
+        "deadline": (timezone.now() + timedelta(days=5)).date().isoformat(),
+        "message": "hi",
+        "usageRights": USAGE_RIGHTS,
+    }
+    pending_offer = verified_brand.post("/v1/offers/", offer_payload, format="json").json()["data"]
+    brand.post("/v1/cart/", {"packageId": str(package.id)}, format="json")
 
-    # When global KYC_ENFORCED=False (or CREATOR_KYC_ENFORCED=False), pitch & bid succeed for unverified creator
     pitch_body = {"message": "Hi team, I would love to collaborate on your festive campaign!"}
-    with override_settings(KYC_ENFORCED=False):
-        pitch_resp = creator.post(f"/v1/brands/{verified_brand.user.brand.id}/pitches/", pitch_body, format="json")
-        assert pitch_resp.status_code == 201
-        upd_resp = brand.patch(f"/v1/campaigns/{camp['id']}/", {"title": "Updated Collab"}, format="json")
-        assert upd_resp.status_code == 200
 
-    # Global KYC_ENFORCED=True gates create/bid/offer/select/pitch/checkout, never campaign PATCH
-    with override_settings(KYC_ENFORCED=True):
-        edit_resp = brand.patch(f"/v1/campaigns/{camp['id']}/", {"title": "Edited Under Toggle"}, format="json")
-        assert edit_resp.status_code == 200
+    # REQUIRE_KYC=True (and KYC_ENFORCED=True) gates create/bid/offer/accept/select/pitch/checkout,
+    # never campaign PATCH or campaign reads
+    for flag in ({"REQUIRE_KYC": True}, {"KYC_ENFORCED": True}):
+        with override_settings(**flag):
+            assert services.is_kyc_enforced(brand.user) is True
+            assert services.is_kyc_enforced(creator.user) is True
+            assert creator.get("/v1/campaigns/").status_code == 200
+            assert creator.get(f"/v1/campaigns/{verified_camp['id']}/").status_code == 200
+            assert brand.patch(f"/v1/campaigns/{camp['id']}/", {"title": "Edited"}, format="json").status_code == 200
 
-        _assert_kyc_required(brand.post("/v1/campaigns/", campaign_payload, format="json"))
-        _assert_kyc_required(
-            brand.post(
-                "/v1/offers/",
-                {
-                    "creatorId": str(creator.user.creator.id),
-                    "deliverable": "1 Reel",
-                    "budget": 500_000,
-                    "deadline": (timezone.now() + timedelta(days=5)).date().isoformat(),
-                    "message": "hi",
-                    "usageRights": USAGE_RIGHTS,
-                },
-                format="json",
+            _assert_kyc_required(brand.post("/v1/campaigns/", campaign_payload, format="json"))
+            _assert_kyc_required(brand.post("/v1/offers/", offer_payload, format="json"))
+            _assert_kyc_required(brand.post(f"/v1/campaigns/{verified_camp['id']}/bids/{verified_bid['id']}/select/"))
+            _assert_kyc_required(
+                brand.post("/v1/checkout/", {"packageId": str(package.id), "usageRights": USAGE_RIGHTS}, format="json")
             )
-        )
-        _assert_kyc_required(brand.post(f"/v1/campaigns/{verified_camp['id']}/bids/{verified_bid['id']}/select/"))
-        _assert_kyc_required(
-            brand.post("/v1/checkout/", {"packageId": str(package.id), "usageRights": USAGE_RIGHTS}, format="json")
-        )
-        _assert_kyc_required(
-            creator.post(
-                f"/v1/campaigns/{verified_camp['id']}/bids/",
-                {"price": 600_000, "message": "hi", "deliveryDays": 3},
-                format="json",
+            _assert_kyc_required(brand.post("/v1/cart/checkout/", {"usageRights": USAGE_RIGHTS}, format="json"))
+            _assert_kyc_required(
+                creator.post(
+                    f"/v1/campaigns/{verified_camp['id']}/bids/",
+                    {"price": 600_000, "message": "hi", "deliveryDays": 3},
+                    format="json",
+                )
             )
-        )
-        other_brand = make_brand("Another Verified Brand")
-        _assert_kyc_required(
-            creator.post(f"/v1/brands/{other_brand.user.brand.id}/pitches/", pitch_body, format="json")
-        )
+            _assert_kyc_required(
+                creator.patch(f"/v1/creators/me/offers/{pending_offer['id']}/", {"status": "accepted"}, format="json")
+            )
+            other_brand = make_brand(f"Another Verified Brand {next(iter(flag))}")
+            _assert_kyc_required(
+                creator.post(f"/v1/brands/{other_brand.user.brand.id}/pitches/", pitch_body, format="json")
+            )
 
 
 def test_admin_review_actions(new_creator: APIClient, new_brand: APIClient, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -404,10 +422,10 @@ def test_admin_review_actions(new_creator: APIClient, new_brand: APIClient, monk
     assert not model_admin.has_add_permission(request) and not model_admin.has_delete_permission(request)
 
 
-def test_orders_require_creator_kyc_but_not_brand_kyc(
+def test_orders_succeed_without_kyc_by_default_and_block_when_enforced(
     make_brand: Any, make_creator: Any, campaign_payload: dict[str, Any]
 ) -> None:
-    """Creator KYC is required on order creation by default; unverified brands are never blocked."""
+    """Orders do not require KYC by default; when CREATOR_KYC_ENFORCED is enabled, rejected creator KYC returns 422."""
     brand = make_brand("Unverified Brand", kyc=False)
     creator = make_creator("Was Verified")
     campaign = brand.post("/v1/campaigns/", campaign_payload, format="json").json()["data"]
@@ -415,9 +433,6 @@ def test_orders_require_creator_kyc_but_not_brand_kyc(
         f"/v1/campaigns/{campaign['id']}/bids/", {"price": 800_000, "message": "hi", "deliveryDays": 5}, format="json"
     ).json()["data"]
     KycProfile.objects.filter(user=creator.user).update(status=KycStatus.REJECTED)
-
-    resp = brand.post(f"/v1/campaigns/{campaign['id']}/bids/{bid['id']}/select/")
-    assert resp.status_code == 422 and resp.json()["error"]["code"] == "COUNTERPARTY_KYC_PENDING"
 
     from apps.creators.models import CreatorPackage
 
@@ -429,13 +444,20 @@ def test_orders_require_creator_kyc_but_not_brand_kyc(
         price_paise=1000,
         delivery_days=3,
     )
-    brand.post("/v1/cart/", {"packageId": str(pkg.id)}, format="json")
-    checkout = brand.post("/v1/cart/checkout/", {"usageRights": USAGE_RIGHTS}, format="json")
-    assert checkout.status_code == 422 and checkout.json()["error"]["code"] == "COUNTERPARTY_KYC_PENDING"
 
-    # Once creator KYC is verified, unverified brand can hire/checkout without KYC
-    KycProfile.objects.filter(user=creator.user).update(status=KycStatus.VERIFIED)
+    # When CREATOR_KYC_ENFORCED=True (and brand KYC off), unverified creator triggers COUNTERPARTY_KYC_PENDING
+    with override_settings(CREATOR_KYC_ENFORCED=True, BRAND_KYC_ENFORCED=False):
+        resp = brand.post(f"/v1/campaigns/{campaign['id']}/bids/{bid['id']}/select/")
+        assert resp.status_code == 422 and resp.json()["error"]["code"] == "COUNTERPARTY_KYC_PENDING"
+
+        brand.post("/v1/cart/", {"packageId": str(pkg.id)}, format="json")
+        checkout = brand.post("/v1/cart/checkout/", {"usageRights": USAGE_RIGHTS}, format="json")
+        assert checkout.status_code == 422 and checkout.json()["error"]["code"] == "COUNTERPARTY_KYC_PENDING"
+
+    # By default (all KYC enforcement disabled), both bid select and cart checkout succeed even without verified KYC
+    brand.post("/v1/cart/", {"packageId": str(pkg.id)}, format="json")
     assert brand.post("/v1/cart/checkout/", {"usageRights": USAGE_RIGHTS}, format="json").status_code == 201
+    assert brand.post(f"/v1/campaigns/{campaign['id']}/bids/{bid['id']}/select/").status_code == 201
 
 
 def test_staff_cannot_review_own_kyc(make_creator: Any) -> None:

@@ -42,8 +42,8 @@ def is_kyc_enforced(user: User | None = None, *, role: str | None = None) -> boo
     if effective_role == "brand":
         return bool(getattr(settings, "BRAND_KYC_ENFORCED", False))
     if effective_role == "creator":
-        return bool(getattr(settings, "CREATOR_KYC_ENFORCED", True))
-    return bool(getattr(settings, "CREATOR_KYC_ENFORCED", True) or getattr(settings, "BRAND_KYC_ENFORCED", False))
+        return bool(getattr(settings, "CREATOR_KYC_ENFORCED", False))
+    return bool(getattr(settings, "CREATOR_KYC_ENFORCED", False) or getattr(settings, "BRAND_KYC_ENFORCED", False))
 
 
 def require_verified(user: User) -> None:

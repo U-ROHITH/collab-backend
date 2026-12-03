@@ -249,10 +249,10 @@ SPECTACULAR_SETTINGS = {
 # --- KYC / field encryption -----------------------------------------------------------------------
 DATA_ENCRYPTION_KEY = env("DATA_ENCRYPTION_KEY", default="")
 DATA_ENCRYPTION_KEY_VERSION = env.int("DATA_ENCRYPTION_KEY_VERSION", default=1)
-# KYC enforcement flags: creator KYC is required by default; brand KYC is optional.
+# KYC enforcement flags: optional for both creators and brands by default.
 # Setting KYC_ENFORCED (or REQUIRE_KYC) explicitly acts as an optional global override for both roles.
 BRAND_KYC_ENFORCED = env.bool("BRAND_KYC_ENFORCED", default=False)
-CREATOR_KYC_ENFORCED = env.bool("CREATOR_KYC_ENFORCED", default=True)
+CREATOR_KYC_ENFORCED = env.bool("CREATOR_KYC_ENFORCED", default=False)
 _raw_kyc_override = env("KYC_ENFORCED", default=env("REQUIRE_KYC", default=""))
 KYC_ENFORCED: bool | None = (
     env.bool("KYC_ENFORCED", default=env.bool("REQUIRE_KYC", default=False)) if _raw_kyc_override != "" else None
