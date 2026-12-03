@@ -106,10 +106,9 @@ class AdminCreatorListOutput(serializers.ModelSerializer):
         }
 
     def get_kycStatus(self, obj: Creator) -> str:  # noqa: N802
-        if not obj.user:
-            return "not_started"
-        kyc = getattr(obj.user, "kyc", None)
-        return kyc.status if kyc else "not_started"
+        from apps.kyc.services import status_of
+
+        return status_of(obj.user)
 
     def get_upiId(self, obj: Creator) -> str | None:  # noqa: N802
         return obj.upi_id or None

@@ -209,6 +209,10 @@ class AdminEscrowActionResult(serializers.Serializer):
 class AdminOrderMarkPaidInput(StrictSerializer):
     paymentReference = serializers.CharField(required=False, allow_blank=True, max_length=120, default="")  # noqa: N815
     reference = serializers.CharField(required=False, allow_blank=True, max_length=120, default="")
+    utr = serializers.CharField(required=False, allow_blank=True, max_length=120, default="")
+    method = serializers.CharField(required=False, allow_blank=True, max_length=40, default="")
+    amount = serializers.DecimalField(max_digits=12, decimal_places=2, required=False, allow_null=True, min_value=1)
+    amountPaise = serializers.IntegerField(required=False, allow_null=True, min_value=1)  # noqa: N815
     note = serializers.CharField(required=False, allow_blank=True, max_length=1000, default="")
     reason = serializers.CharField(required=False, allow_blank=True, max_length=500, default="")
 

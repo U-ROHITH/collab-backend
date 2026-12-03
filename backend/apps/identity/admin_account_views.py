@@ -18,6 +18,12 @@ from apps.core.exceptions import Conflict, NotFound
 from apps.identity.admin_account_serializers import (
     AdminAccountActionResult,
     AdminAccountUserOutput,
+    AdminDeleteAccountInput,
+    AdminDeleteAccountResult,
+    AdminKycDirectApproveInput,
+    AdminKycDirectApproveResult,
+    AdminKycRemindInput,
+    AdminKycRemindResult,
     AdminPasswordResetInput,
     AdminPasswordResetResult,
     AdminReactivateAccountInput,
@@ -35,7 +41,7 @@ from apps.identity.models import (
     UserStatus,
 )
 from apps.identity.permissions import RequireAdminRoles
-from apps.identity.services import _hash_code
+from apps.identity.services import _hash_code, admin_set_password, delete_or_anonymise_user
 from apps.notifications.services import notify
 
 logger = logging.getLogger(__name__)
@@ -197,7 +203,7 @@ class AdminReactivateAccountView(APIView):
 
 @extend_schema(tags=["Admin - Users"])
 class AdminPasswordResetView(APIView):
-    """Initiate a 30-minute password reset flow for a user without exposing credentials."""
+    """Reset a user's password directly (when password/newPassword is sent) or send a 30-min reset code."""
 
     permission_classes = [RequireAdminRoles(AdminRole.TRUST_SAFETY)]
 
@@ -208,10 +214,29 @@ class AdminPasswordResetView(APIView):
         if user is None:
             raise NotFound("User not found.")
 
-        input_serializer = AdminPasswordResetInput(data=request.data if request.data else {})
+        input_serializer = AdminPasswordResetInput(data=request.data if request.data else {}, context={"user": user})
         input_serializer.is_valid(raise_exception=True)
         reason = input_serializer.validated_data.get("reason", "")
         note = input_serializer.validated_data.get("note", "")
+        direct_password = input_serializer.validated_data.get("_resolved_password")
+
+        if direct_password:
+            audit = admin_set_password(
+                admin=request.user,
+                target_user=user,
+                password=direct_password,
+                reason=reason,
+                note=note,
+            )
+            return Response(
+                {
+                    "sentTo": user.email or user.phone or None,
+                    "expiresAt": None,
+                    "expiresInMinutes": 0,
+                    "message": "Password reset successfully.",
+                    "audit": audit,
+                }
+            )
 
         destination = user.email or user.phone
         channel = OtpChannel.EMAIL if user.email else OtpChannel.SMS
@@ -340,3 +365,218 @@ class AdminSessionsRevokeView(APIView):
                     "audit": audit,
                 }
             )
+
+
+def _handle_delete_or_anonymise(
+    request: Request, user_id: UUID, *, forced_mode: str | None = None
+) -> Response:
+    resolved_id = _resolve_user_id(user_id)
+    user = User.objects.filter(pk=resolved_id).first()
+    if user is None:
+        raise NotFound("User not found.")
+
+    inp = AdminDeleteAccountInput(data=request.data or {})
+    inp.is_valid(raise_exception=True)
+    v = inp.validated_data
+    mode = forced_mode or v.get("mode", "auto")
+    result = delete_or_anonymise_user(
+        user=user,
+        admin=request.user,
+        mode=mode,
+        reason=v.get("reason", ""),
+        note=v.get("note", ""),
+    )
+    return Response(
+        {
+            "outcome": result["outcome"],
+            "deletedUserId": result["deletedUserId"],
+            "user": AdminAccountUserOutput(result["user"]).data if result["user"] else None,
+            "audit": result["audit"],
+        }
+    )
+
+
+@extend_schema(tags=["Admin - Users"])
+class AdminDeleteAccountView(APIView):
+    """Delete an account cleanly (or anonymise when orders/payments exist)."""
+
+    permission_classes = [RequireAdminRoles(AdminRole.TRUST_SAFETY)]
+
+    @extend_schema(request=AdminDeleteAccountInput, responses={200: AdminDeleteAccountResult})
+    def post(self, request: Request, user_id: UUID) -> Response:
+        return _handle_delete_or_anonymise(request, user_id)
+
+    @extend_schema(responses={200: AdminDeleteAccountResult})
+    def delete(self, request: Request, user_id: UUID) -> Response:
+        return _handle_delete_or_anonymise(request, user_id)
+
+
+@extend_schema(tags=["Admin - Users"])
+class AdminAnonymiseAccountView(APIView):
+    """Anonymise and deactivate a user account while preserving financial/order history."""
+
+    permission_classes = [RequireAdminRoles(AdminRole.TRUST_SAFETY)]
+
+    @extend_schema(request=AdminDeleteAccountInput, responses={200: AdminDeleteAccountResult})
+    def post(self, request: Request, user_id: UUID) -> Response:
+        return _handle_delete_or_anonymise(request, user_id, forced_mode="anonymise")
+
+
+@extend_schema(tags=["Admin - Users"])
+class AdminKycRemindView(APIView):
+    """Send a KYC reminder (in-app, email, SMS) to a creator or brand without blocking their account."""
+
+    permission_classes = [RequireAdminRoles(AdminRole.TRUST_SAFETY)]
+
+    @extend_schema(request=AdminKycRemindInput, responses={200: AdminKycRemindResult})
+    def post(self, request: Request, user_id: UUID) -> Response:
+        from apps.kyc.services import send_verification_outbound
+
+        resolved_id = _resolve_user_id(user_id)
+        user = User.objects.filter(pk=resolved_id).first()
+        if user is None:
+            raise NotFound("User not found.")
+
+        inp = AdminKycRemindInput(data=request.data or {})
+        inp.is_valid(raise_exception=True)
+        raw_message = inp.validated_data.get("message", "").strip()
+        reason = inp.validated_data.get("reason", "").strip()
+        final_message = (
+            raw_message
+            or reason
+            or "Please complete your KYC verification to keep your account up to date."
+        )
+
+        detail: dict[str, Any] = {"message": final_message}
+        if reason:
+            detail["reason"] = reason
+        audit = record_audit(
+            admin=request.user,
+            action="verification.remind",
+            target=user,
+            detail=detail,
+        )
+
+        title = "KYC Verification Reminder"
+        notify_data: dict[str, Any] = {"message": final_message}
+        if reason:
+            notify_data["reason"] = reason
+        notify(
+            user_id=user.id,
+            type="kyc_reminder",
+            title=title,
+            body=final_message,
+            data=notify_data,
+        )
+        send_verification_outbound(user, title, final_message)
+        return Response(
+            {
+                "user": AdminAccountUserOutput(user).data,
+                "message": final_message,
+                "audit": audit,
+            }
+        )
+
+
+@extend_schema(tags=["Admin - Users"])
+class AdminKycDirectApproveView(APIView):
+    """Directly verify a user's KYC without uploaded documents (super_admin only)."""
+
+    permission_classes = [RequireAdminRoles(AdminRole.SUPER_ADMIN)]
+
+    @extend_schema(request=AdminKycDirectApproveInput, responses={200: AdminKycDirectApproveResult})
+    def post(self, request: Request, user_id: UUID) -> Response:
+        from apps.kyc.models import KycProfile, KycStatus, VerificationRequest, VerificationStatus
+        from apps.kyc.services import _kind_of, approval_side_effects, send_verification_outbound
+
+        resolved_id = _resolve_user_id(user_id)
+        inp = AdminKycDirectApproveInput(data=request.data or {})
+        inp.is_valid(raise_exception=True)
+        reason = inp.validated_data.get("reason", "").strip()
+        note = inp.validated_data.get("note", "").strip()
+
+        now = timezone.now()
+        with transaction.atomic():
+            user = User.objects.select_for_update().filter(pk=resolved_id).first()
+            if user is None:
+                raise NotFound("User not found.")
+
+            kyc, _ = KycProfile.objects.select_for_update().get_or_create(user=user)
+            kyc.status = KycStatus.VERIFIED
+            kyc.pan_verified = kyc.pan_done
+            kyc.bank_verified = kyc.bank_done
+            kyc.rejection_reason = ""
+            kyc.review_message = ""
+            kyc.requested_items = []
+            kyc.reviewed_at = now
+            kyc.reviewed_by = request.user
+            kyc.save(
+                update_fields=[
+                    "status",
+                    "pan_verified",
+                    "bank_verified",
+                    "rejection_reason",
+                    "review_message",
+                    "requested_items",
+                    "reviewed_at",
+                    "reviewed_by",
+                    "updated_at",
+                ]
+            )
+
+            kind = _kind_of(user)
+            open_vrs = list(
+                VerificationRequest.objects.select_for_update().filter(
+                    user=user,
+                    status__in=[VerificationStatus.PENDING, VerificationStatus.INFO_REQUESTED],
+                )
+            )
+            for vr in open_vrs:
+                vr.status = VerificationStatus.APPROVED
+                vr.decided_at = now
+                vr.decided_by = request.user
+                vr.decision_reason = reason
+                vr.decision_note = note
+                vr.save(
+                    update_fields=[
+                        "status",
+                        "decided_at",
+                        "decided_by",
+                        "decision_reason",
+                        "decision_note",
+                        "updated_at",
+                    ]
+                )
+
+            checks = open_vrs[0].checks if open_vrs else []
+            approval_side_effects(kind=kind, user_id=user.id, checks=checks)
+
+            detail: dict[str, Any] = {"kycId": str(kyc.id), "direct": True}
+            if reason:
+                detail["reason"] = reason
+            if note:
+                detail["note"] = note
+            audit = record_audit(
+                admin=request.user,
+                action="verification.approve_direct",
+                target=user,
+                detail=detail,
+            )
+
+        title = "KYC Verified"
+        body = "Your KYC verification has been approved."
+        notify(
+            user_id=user.id,
+            type="kyc_verified",
+            title=title,
+            body=body,
+            data={"direct": True},
+        )
+        send_verification_outbound(user, title, body)
+        return Response(
+            {
+                "user": AdminAccountUserOutput(user).data,
+                "kycStatus": kyc.status,
+                "audit": audit,
+            }
+        )

@@ -149,6 +149,30 @@ class SignupCompleteInput(StrictSerializer):
         return attrs
 
 
+class RegisterInput(StrictSerializer):
+    email = serializers.EmailField(max_length=254)
+    password = serializers.CharField(max_length=128, write_only=True, trim_whitespace=False)
+    confirmPassword = serializers.CharField(max_length=128, write_only=True, trim_whitespace=False)  # noqa: N815
+    role = serializers.ChoiceField(choices=[Role.BRAND, Role.CREATOR])
+    fullName = serializers.CharField(max_length=120)  # noqa: N815
+    brandName = serializers.CharField(max_length=120, required=False, allow_blank=True, default="")  # noqa: N815
+    displayName = serializers.CharField(max_length=80, required=False, allow_blank=True, default="")  # noqa: N815
+
+    def validate_email(self, value: str) -> str:
+        return value.strip().lower()
+
+    def validate_fullName(self, value: str) -> str:  # noqa: N802
+        cleaned = value.strip()
+        if not cleaned:
+            raise serializers.ValidationError("Enter your full name.")
+        return cleaned
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        probe_user = User(email=attrs.get("email", ""), full_name=attrs.get("fullName", ""))
+        check_new_password(attrs, probe_user, required=True)
+        return attrs
+
+
 class LoginInput(StrictSerializer):
     identifier = serializers.CharField(max_length=254, help_text="Email address or mobile number.")
     password = serializers.CharField(max_length=128, write_only=True, trim_whitespace=False)

@@ -9,6 +9,7 @@ from rest_framework.views import APIView
 
 from apps.core.pagination import EnvelopeCursorPagination
 from apps.identity.permissions import IsApprovedCreator, IsBrand, IsCreator
+from apps.kyc.services import require_verified as require_kyc
 from apps.pitches import services
 from apps.pitches.models import Pitch
 from apps.pitches.selectors import pitches_for_brand, pitches_for_creator
@@ -28,6 +29,7 @@ class BrandPitchCreateView(APIView):
 
     @extend_schema(request=PitchCreateInput, responses={201: PitchOutput})
     def post(self, request: Request, brand_id: UUID) -> Response:
+        require_kyc(request.user)
         data = PitchCreateInput(data=request.data)
         data.is_valid(raise_exception=True)
         v = data.validated_data

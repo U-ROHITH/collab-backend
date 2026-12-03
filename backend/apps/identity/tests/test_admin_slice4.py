@@ -623,3 +623,279 @@ def test_admin_campaign_list_output_status_and_note(brand: APIClient, campaign_p
     hide_log = AuditLog.objects.filter(entity_id=camp_id, action="campaign.hide").first()
     assert hide_log is not None
     assert hide_log.detail["note"] == "Internal ticket LL-42"
+
+
+def test_direct_register_without_otp_and_login_parity() -> None:
+    anon = APIClient()
+
+    # Register brand directly without OTP
+    brand_payload = {
+        "email": "DirectBrand@Example.com",
+        "password": "StrongPassword!2026",
+        "confirmPassword": "StrongPassword!2026",
+        "role": "brand",
+        "fullName": "Asha Nair",
+        "brandName": "Kaveri Foods",
+    }
+    b_resp = anon.post("/v1/auth/register/", brand_payload, format="json")
+    assert b_resp.status_code == 201, b_resp.json()
+    b_data = b_resp.json()["data"]
+    assert b_data["access"] and b_data["refresh"]
+    assert b_data["user"]["email"] == "directbrand@example.com"
+    assert b_data["user"]["role"] == "brand"
+    assert b_data["user"]["needsOnboarding"] is False
+    assert b_data["user"]["hasPassword"] is True
+    assert b_data["user"]["profileId"] is not None
+
+    # Register creator directly without OTP
+    c_resp = anon.post(
+        "/v1/auth/register/",
+        {
+            "email": "directcreator@example.com",
+            "password": "StrongPassword!2026",
+            "confirmPassword": "StrongPassword!2026",
+            "role": "creator",
+            "fullName": "Rohan Verma",
+            "displayName": "Rohan Creates",
+        },
+        format="json",
+    )
+    assert c_resp.status_code == 201, c_resp.json()
+    assert c_resp.json()["data"]["user"]["role"] == "creator"
+    assert Creator.objects.get(user__email="directcreator@example.com").display_name == "Rohan Creates"
+
+    # Duplicate email returns 409 USER_EXISTS
+    dup = anon.post("/v1/auth/register/", brand_payload, format="json")
+    assert dup.status_code == 409 and dup.json()["error"]["code"] == "USER_EXISTS"
+
+    # Registered user can immediately log in via /v1/auth/login/ and read /v1/auth/me/
+    login_resp = anon.post(
+        "/v1/auth/login/",
+        {"identifier": "directbrand@example.com", "password": "StrongPassword!2026"},
+        format="json",
+    )
+    assert login_resp.status_code == 200, login_resp.json()
+    client = APIClient()
+    client.credentials(HTTP_AUTHORIZATION=f"Bearer {login_resp.json()['data']['access']}")
+    assert client.get("/v1/brands/me/").status_code == 200
+
+
+def test_admin_direct_password_reset_api_and_ops_view(creator: APIClient) -> None:
+    admin_client, _ = _make_admin_client(role=AdminRole.TRUST_SAFETY)
+    target = creator.user  # type: ignore[attr-defined]
+    target.email = "reset_me@example.com"
+    target.save(update_fields=["email"])
+
+    resp = admin_client.post(
+        f"/v1/admin/users/{target.id}/password-reset/",
+        {
+            "newPassword": "FreshAdminPass!2026",
+            "confirmPassword": "FreshAdminPass!2026",
+            "reason": "Support ticket #LL-1042",
+        },
+        format="json",
+    )
+    assert resp.status_code == 200, resp.json()
+    assert resp.json()["data"]["expiresInMinutes"] == 0
+    assert resp.json()["data"]["audit"]["id"]
+
+    # User can log in with the new password
+    login_resp = APIClient().post(
+        "/v1/auth/login/",
+        {"identifier": "reset_me@example.com", "password": "FreshAdminPass!2026"},
+        format="json",
+    )
+    assert login_resp.status_code == 200, login_resp.json()
+
+    # Django Admin /ops/ user_change_password view resets password too
+    from django.contrib.admin.sites import AdminSite
+    from django.contrib.messages.storage.fallback import FallbackStorage
+    from django.test import RequestFactory
+
+    from apps.identity.admin import UserAdmin
+
+    su = User.objects.create_superuser(email="ops_pw@example.com", password="x" * 20)
+    req = RequestFactory().post(
+        f"/ops/identity/user/{target.id}/password/",
+        {"password1": "OpsChangedPass!2026", "password2": "OpsChangedPass!2026"},
+    )
+    req.user = su
+    req.session = {}  # type: ignore[attr-defined]
+    req._messages = FallbackStorage(req)  # type: ignore[attr-defined]
+    ua = UserAdmin(User, AdminSite())
+    ops_resp = ua.user_change_password(req, str(target.id))
+    assert ops_resp.status_code == 302
+    target.refresh_from_db()
+    assert target.check_password("OpsChangedPass!2026")
+
+
+def test_admin_delete_and_anonymise_account_for_support_tickets(
+    make_brand: Any, make_creator: Any
+) -> None:
+    from apps.orders import services as order_services
+    from apps.orders.models import Order
+    from apps.support.models import SupportTicket, TicketStatus, TicketTopic
+    from tests.fixtures import USAGE_RIGHTS
+
+    admin_client, _ = _make_admin_client(role=AdminRole.TRUST_SAFETY)
+
+    # 1. Account without orders/payments (even with an "account" support ticket) is deleted completely
+    fresh_creator = make_creator("Delete Candidate", kyc=False)
+    SupportTicket.objects.create(
+        user=fresh_creator.user,
+        role="creator",
+        topic=TicketTopic.ACCOUNT,
+        subject="Please delete my account",
+    )
+    del_resp = admin_client.delete(f"/v1/admin/users/{fresh_creator.user.id}/")
+    assert del_resp.status_code == 200, del_resp.json()
+    assert del_resp.json()["data"]["outcome"] == "deleted"
+    assert not User.objects.filter(pk=fresh_creator.user.id).exists()
+
+    # 2. Account with orders is safely anonymised, keeping financial/order rows and closing account ticket
+    brand_c = make_brand("Keep Financial Brand")
+    cr_c = make_creator("Financial Creator")
+    order_services.create_order(
+        actor=brand_c.user,
+        brand=brand_c.user.brand,
+        creator=cr_c.user.creator,
+        source_type="offer",
+        source_id=cr_c.user.id,
+        title="Sponsored Reel",
+        deliverables="1 Reel",
+        brief="Brief",
+        subtotal_paise=250_000,
+        delivery_days=5,
+        usage_rights=USAGE_RIGHTS,
+    )
+    ticket = SupportTicket.objects.create(
+        user=cr_c.user,
+        role="creator",
+        topic=TicketTopic.ACCOUNT,
+        subject="Delete my account (GDPR)",
+    )
+
+    anon_resp = admin_client.post(
+        f"/v1/admin/users/{cr_c.user.id}/delete/",
+        {"reason": "Account deletion support ticket"},
+        format="json",
+    )
+    assert anon_resp.status_code == 200, anon_resp.json()
+    assert anon_resp.json()["data"]["outcome"] == "anonymised"
+
+    cr_c.user.refresh_from_db()
+    cr_c.user.creator.refresh_from_db()
+    ticket.refresh_from_db()
+    assert cr_c.user.status == "deactivated"
+    assert cr_c.user.email == f"deleted-{cr_c.user.id}@anonymised.local" and cr_c.user.phone is None
+    assert not cr_c.user.has_usable_password()
+    assert cr_c.user.creator.upi_id == ""
+    assert ticket.status == TicketStatus.CLOSED
+    assert Order.objects.filter(creator=cr_c.user.creator).exists()
+
+
+def test_admin_kyc_remind_and_direct_approve_endpoints_and_kyc_status_exposure(
+    make_brand: Any, make_creator: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from django.core import mail
+    from django.utils import timezone
+
+    from apps.identity import providers
+    from apps.identity.models import AuditLog
+    from apps.kyc.models import KycProfile, KycStatus, VerificationKind, VerificationRequest
+    from apps.notifications.models import Notification
+
+    sms_sent: list[tuple[str, str]] = []
+    monkeypatch.setattr(providers, "send_sms_message", lambda phone, msg: sms_sent.append((phone, msg)) or True)
+
+    fin_client, _ = _make_admin_client(role=AdminRole.FINANCE)
+    ts_client, _ = _make_admin_client(role=AdminRole.TRUST_SAFETY)
+    sa_client, _ = _make_admin_client(role=AdminRole.SUPER_ADMIN)
+
+    brand_c = make_brand("KYC Status Brand", kyc=False)
+    creator_c = make_creator("KYC Status Creator", kyc=False)
+    brand_c.user.email = "brand_remind@linkloom.test"
+    brand_c.user.save(update_fields=["email"])
+
+    # 1. Normalized kycStatus appears on creator & brand admin list and detail endpoints
+    KycProfile.objects.create(user=brand_c.user, status=KycStatus.ACTION_NEEDED)
+    b_list = ts_client.get("/v1/admin/users/brands/").json()["data"]
+    b_item = next(x for x in b_list if x["id"] == str(brand_c.user.brand.id))
+    assert b_item["kycStatus"] == "rejected"
+    assert ts_client.get(f"/v1/admin/users/brands/{brand_c.user.brand.id}/").json()["data"]["kycStatus"] == "rejected"
+
+    c_list = ts_client.get("/v1/admin/users/creators/").json()["data"]
+    c_item = next(x for x in c_list if x["id"] == str(creator_c.user.creator.id))
+    assert c_item["kycStatus"] == "not_started"
+    assert (
+        ts_client.get(f"/v1/admin/users/creators/{creator_c.user.creator.id}/").json()["data"]["kycStatus"]
+        == "not_started"
+    )
+
+    # 2. POST /v1/admin/users/<user_id>/kyc/remind/ permissions, notifications, outbound, audit
+    assert (
+        fin_client.post(
+            f"/v1/admin/users/{brand_c.user.id}/kyc/remind/",
+            {"message": "Finish KYC", "reason": "Nudge"},
+            format="json",
+        ).status_code
+        == 403
+    )
+    mail.outbox = []
+    r_ok = ts_client.post(
+        f"/v1/admin/users/{brand_c.user.id}/kyc/remind/",
+        {"message": "Please upload PAN and bank details", "reason": "Monthly KYC drive"},
+        format="json",
+    )
+    assert r_ok.status_code == 200, r_ok.json()
+    assert r_ok.json()["data"]["audit"]["id"]
+    notif_rem = Notification.objects.filter(user=brand_c.user, type="kyc_reminder").first()
+    assert notif_rem is not None and notif_rem.body == "Please upload PAN and bank details"
+    assert len(mail.outbox) == 1 and mail.outbox[0].to == ["brand_remind@linkloom.test"]
+    assert AuditLog.objects.filter(entity_id=str(brand_c.user.id), action="verification.remind").exists()
+
+    # trust_safety or super_admin works on creator /accounts/ alias too + dispatches SMS
+    r_cr = sa_client.post(
+        f"/v1/admin/users/accounts/{creator_c.user.id}/kyc/remind/",
+        {"message": "Creator KYC nudge", "reason": "Reminder"},
+        format="json",
+    )
+    assert r_cr.status_code == 200
+    assert len(sms_sent) == 1 and sms_sent[0][0] == creator_c.user.phone
+
+    # 3. POST /v1/admin/users/<user_id>/kyc/approve/ is super_admin-only and verifies without documents
+    assert (
+        ts_client.post(
+            f"/v1/admin/users/{creator_c.user.id}/kyc/approve/",
+            {"reason": "Manual bypass", "note": "Verified offline"},
+            format="json",
+        ).status_code
+        == 403
+    )
+    assert fin_client.post(f"/v1/admin/users/{creator_c.user.id}/kyc/approve/", {}, format="json").status_code == 403
+
+    # Add an open VerificationRequest for the creator with no documents to confirm it resolves too
+    kyc_cr = KycProfile.objects.create(user=creator_c.user, status=KycStatus.PENDING)
+    vr = VerificationRequest.objects.create(
+        user=creator_c.user,
+        kyc_profile=kyc_cr,
+        kind=VerificationKind.CREATOR,
+        sla_due_at=timezone.now(),
+    )
+
+    ap_ok = sa_client.post(
+        f"/v1/admin/users/{creator_c.user.id}/kyc/approve/",
+        {"reason": "Offline verification completed", "note": "Docs checked via email"},
+        format="json",
+    )
+    assert ap_ok.status_code == 200, ap_ok.json()
+    assert ap_ok.json()["data"]["kycStatus"] == "verified"
+
+    vr.refresh_from_db()
+    assert vr.status == "approved"
+    assert creator_c.get("/v1/kyc/").json()["data"]["status"] == "verified"
+    assert creator_c.get("/v1/auth/me/").json()["data"]["kycStatus"] == "verified"
+    cr_detail = sa_client.get(f"/v1/admin/users/creators/{creator_c.user.creator.id}/").json()["data"]
+    assert cr_detail["kycStatus"] == "verified"
+    assert Notification.objects.filter(user=creator_c.user, type="kyc_verified").exists()
+    assert AuditLog.objects.filter(entity_id=str(creator_c.user.id), action="verification.approve_direct").exists()

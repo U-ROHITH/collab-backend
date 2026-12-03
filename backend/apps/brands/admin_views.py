@@ -41,7 +41,7 @@ class AdminBrandListView(APIView):
         responses={200: AdminBrandListOutput(many=True)},
     )
     def get(self, request: Request) -> Response:
-        base_qs = Brand.objects.select_related("owner")
+        base_qs = Brand.objects.select_related("owner", "owner__kyc")
 
         total_brands = base_qs.count()
         suspended_brands = base_qs.filter(owner__status=UserStatus.SUSPENDED).count()
@@ -142,7 +142,7 @@ class AdminBrandDetailView(APIView):
 
     @extend_schema(responses={200: AdminBrandDetailOutput})
     def get(self, request: Request, id: UUID) -> Response:
-        brand = Brand.objects.select_related("owner").filter(pk=id).first()
+        brand = Brand.objects.select_related("owner", "owner__kyc").filter(pk=id).first()
         if brand is None:
             raise NotFound("Brand not found.")
         return Response(AdminBrandDetailOutput(brand).data)

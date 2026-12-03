@@ -46,6 +46,7 @@ class AdminVerificationListOutput(serializers.ModelSerializer):
     slaDueAt = serializers.DateTimeField(source="sla_due_at")  # noqa: N815
     submittedAt = serializers.DateTimeField(source="submitted_at")  # noqa: N815
     decidedAt = serializers.DateTimeField(source="decided_at", allow_null=True)  # noqa: N815
+    requestedItems = serializers.SerializerMethodField()  # noqa: N815
     checksSummary = serializers.SerializerMethodField()  # noqa: N815
 
     class Meta:
@@ -61,8 +62,12 @@ class AdminVerificationListOutput(serializers.ModelSerializer):
             "slaDueAt",
             "submittedAt",
             "decidedAt",
+            "requestedItems",
             "checksSummary",
         )
+
+    def get_requestedItems(self, obj: VerificationRequest) -> list[str]:  # noqa: N802
+        return list(obj.requested_items or [])
 
     def get_account(self, obj: VerificationRequest) -> str | None:
         return _account_id_for_verification(obj)
@@ -173,6 +178,7 @@ class AdminVerificationDetailOutput(serializers.ModelSerializer):
     slaDueAt = serializers.DateTimeField(source="sla_due_at")  # noqa: N815
     submittedAt = serializers.DateTimeField(source="submitted_at")  # noqa: N815
     decidedAt = serializers.DateTimeField(source="decided_at", allow_null=True)  # noqa: N815
+    requestedItems = serializers.SerializerMethodField()  # noqa: N815
     decision = serializers.SerializerMethodField()
     profile = serializers.SerializerMethodField()
     kyc = serializers.SerializerMethodField()
@@ -200,6 +206,7 @@ class AdminVerificationDetailOutput(serializers.ModelSerializer):
             "submittedAt",
             "decidedAt",
             "decidedBy",
+            "requestedItems",
             "decision",
             "profile",
             "kyc",
@@ -223,6 +230,9 @@ class AdminVerificationDetailOutput(serializers.ModelSerializer):
             return None
         db = obj.decided_by
         return {"id": str(db.id), "fullName": db.full_name, "email": db.email, "role": db.role}
+
+    def get_requestedItems(self, obj: VerificationRequest) -> list[str]:  # noqa: N802
+        return list(obj.requested_items or [])
 
     def get_decision(self, obj: VerificationRequest) -> dict[str, Any]:
         return {

@@ -25,6 +25,7 @@ from apps.identity.serializers import (
     PasswordChangeInput,
     PasswordResetInput,
     RefreshInput,
+    RegisterInput,
     SignupCompleteInput,
 )
 
@@ -81,6 +82,32 @@ class GoogleSignInView(APIView):
         result = services.google_sign_in(id_token=data.validated_data["idToken"], role=data.validated_data.get("role"))
         return Response(
             AuthTokensOutput({"access": result.access, "refresh": result.refresh, "user": result.user}).data
+        )
+
+
+class RegisterView(APIView):
+    """POST {email, password, confirmPassword, role, fullName, brandName | displayName} -> {access, refresh, user}."""
+
+    authentication_classes: list = []
+    permission_classes = [AllowAny]
+    throttle_scope = "login"
+
+    @extend_schema(request=RegisterInput, responses={201: AuthTokensOutput})
+    def post(self, request: Request) -> Response:
+        data = RegisterInput(data=request.data)
+        data.is_valid(raise_exception=True)
+        v = data.validated_data
+        result = services.register_with_password(
+            email=v["email"],
+            password=v["password"],
+            role=v["role"],
+            full_name=v["fullName"],
+            brand_name=v.get("brandName", ""),
+            display_name=v.get("displayName", ""),
+        )
+        return Response(
+            AuthTokensOutput({"access": result.access, "refresh": result.refresh, "user": result.user}).data,
+            status=status.HTTP_201_CREATED,
         )
 
 

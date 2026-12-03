@@ -191,8 +191,10 @@ def test_admin_verifications_list_filtering_and_counts(creator: APIClient, brand
     by_kind = {item["kind"]: item for item in res["data"]}
     assert by_kind["creator"]["userId"] == str(creator.user.id)
     assert by_kind["creator"]["account"] == str(creator.user.creator.id)
+    assert by_kind["creator"]["requestedItems"] == []
     assert by_kind["brand"]["userId"] == str(brand.user.id)
     assert by_kind["brand"]["account"] == str(brand.user.brand.id)
+    assert by_kind["brand"]["requestedItems"] == []
     counts = res["meta"]["counts"]
     assert counts["total"] == 2
     assert counts["pending"] == 2
@@ -217,6 +219,7 @@ def test_admin_verifications_detail_view(creator: APIClient) -> None:
     data = r.json()["data"]
     assert data["id"] == str(vr.id)
     assert data["kind"] == "creator"
+    assert data["requestedItems"] == []
     assert data["submittedAt"] is not None
     assert data["kyc"]["submittedAt"] is not None
     assert data["kyc"]["pan"]["masked"] == "XXXXXX234F"
@@ -341,6 +344,11 @@ def test_admin_verification_request_info_sets_rejected_reopens_steps_and_resubmi
     assert req_resp.json()["data"]["verification"]["status"] == "info_requested"
 
     # KycProfile becomes rejected + rejectionReason so creator/brand UI shows rejected (not "Not started")
+    assert req_resp.json()["data"]["verification"]["requestedItems"] == ["id", "bank"]
+    list_item = admin_client.get("/v1/admin/verifications/?status=info_requested").json()["data"][0]
+    assert list_item["requestedItems"] == ["id", "bank"]
+    detail_item = admin_client.get(f"/v1/admin/verifications/{vr.id}/").json()["data"]
+    assert detail_item["requestedItems"] == ["id", "bank"]
     vr.refresh_from_db()
     assert vr.status == VerificationStatus.INFO_REQUESTED
     assert vr.kyc_profile.status == KycStatus.REJECTED

@@ -1,6 +1,8 @@
 import re
 from typing import Any
 
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.validators import URLValidator
 from rest_framework import serializers
 
 from apps.brands.models import Brand, BrandList, CartItem
@@ -91,7 +93,7 @@ class BrandOutput(serializers.ModelSerializer):
 
 class BrandInput(StrictSerializer):
     name = serializers.CharField(max_length=120, required=False)
-    website = serializers.CharField(max_length=300, required=False, allow_blank=True)
+    website = serializers.CharField(max_length=300, required=False, allow_blank=True, allow_null=True)
     industry = serializers.CharField(max_length=80, required=False, allow_blank=True)
     category = serializers.CharField(max_length=80, required=False, allow_blank=True)
     legalName = serializers.CharField(max_length=200, required=False, allow_blank=True)  # noqa: N815
@@ -110,11 +112,17 @@ class BrandInput(StrictSerializer):
     signatoryName = serializers.CharField(max_length=120, required=False, allow_blank=True)  # noqa: N815
     signatoryDesignation = serializers.CharField(max_length=80, required=False, allow_blank=True)  # noqa: N815
 
-    def validate_website(self, value: str) -> str:
-        value = value.strip()
-        if value and not (value.startswith("http://") or value.startswith("https://")):
-            return f"https://{value}"
-        return value
+    def validate_website(self, value: str | None) -> str:
+        val = (value or "").strip()
+        if not val:
+            return ""
+        if not (val.startswith("http://") or val.startswith("https://")):
+            val = f"https://{val}"
+        try:
+            URLValidator()(val)
+        except DjangoValidationError:
+            raise serializers.ValidationError("Enter a valid URL.") from None
+        return val
 
     def validate_companyPan(self, value: str) -> str:  # noqa: N802
         val = value.strip().upper()

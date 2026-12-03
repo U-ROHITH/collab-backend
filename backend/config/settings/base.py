@@ -242,8 +242,10 @@ SPECTACULAR_SETTINGS = {
 # --- KYC / field encryption -----------------------------------------------------------------------
 DATA_ENCRYPTION_KEY = env("DATA_ENCRYPTION_KEY", default="")
 DATA_ENCRYPTION_KEY_VERSION = env.int("DATA_ENCRYPTION_KEY_VERSION", default=1)
-# Kill switch: when False, bids/offers/checkout/campaign creation no longer require verified KYC.
-KYC_ENFORCED = env.bool("KYC_ENFORCED", default=True)
+# Kill switch: default False so creators & brands can publish and transact without waiting on KYC approval.
+# Honors either KYC_ENFORCED or REQUIRE_KYC env var when set.
+KYC_ENFORCED = env.bool("KYC_ENFORCED", default=env.bool("REQUIRE_KYC", default=False))
+REQUIRE_KYC = KYC_ENFORCED
 CAMPAIGN_MODERATION_ENFORCED = env.bool("CAMPAIGN_MODERATION_ENFORCED", default=True)
 # Payouts (Razorpay Route) aren't built. Stays False so the app hides withdraw/payout screens.
 PAYOUTS_ENABLED = False

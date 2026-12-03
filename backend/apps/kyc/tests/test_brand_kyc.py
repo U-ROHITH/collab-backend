@@ -125,12 +125,20 @@ def test_creators_cant_use_brand_kyc(creator: APIClient) -> None:
     assert creator.get(KYC).status_code == 403
 
 
-def test_unverified_brand_blocked_until_kyc_verified(
+def test_unverified_brand_is_never_blocked_and_website_is_optional(
     new_brand: APIClient, make_creator: Any, campaign_payload: dict[str, Any]
 ) -> None:
     creator = make_creator("Verified Creator")
+
+    # Clearing/omitting brand website never blocks profile update or campaign publishing
+    w_empty = new_brand.patch("/v1/brands/me/", {"website": ""}, format="json")
+    assert w_empty.status_code == 200 and w_empty.json()["data"]["website"] == ""
+    w_null = new_brand.patch("/v1/brands/me/", {"website": None}, format="json")
+    assert w_null.status_code == 200 and w_null.json()["data"]["website"] == ""
+    assert new_brand.patch("/v1/brands/me/", {"website": "not a valid url"}, format="json").status_code == 400
+
     campaign = new_brand.post("/v1/campaigns/", campaign_payload, format="json")
-    assert campaign.status_code == 403 and campaign.json()["error"]["code"] == "KYC_REQUIRED"
+    assert campaign.status_code == 201, campaign.json()
 
     offer = {
         "creatorId": str(creator.user.creator.id),
@@ -141,18 +149,9 @@ def test_unverified_brand_blocked_until_kyc_verified(
         "usageRights": USAGE_RIGHTS,
     }
     sent = new_brand.post("/v1/offers/", offer, format="json")
-    assert sent.status_code == 403 and sent.json()["error"]["code"] == "KYC_REQUIRED"
-
-    # Once verified by an admin, the brand can create campaigns and send offers
-    new_brand.post(f"{KYC}pan/", PAN, format="json")
-    _admin().post(f"/v1/admin/verifications/{_verification(new_brand.user).id}/approve/")
-
-    campaign_ok = new_brand.post("/v1/campaigns/", campaign_payload, format="json")
-    assert campaign_ok.status_code == 201, campaign_ok.json()
-    sent_ok = new_brand.post("/v1/offers/", offer, format="json")
-    assert sent_ok.status_code == 201, sent_ok.json()
+    assert sent.status_code == 201, sent.json()
     accepted = creator.patch(
-        f"/v1/creators/me/offers/{sent_ok.json()['data']['id']}/", {"status": "accepted"}, format="json"
+        f"/v1/creators/me/offers/{sent.json()['data']['id']}/", {"status": "accepted"}, format="json"
     )
     assert accepted.status_code == 200, accepted.json()
     assert accepted.json()["data"]["order"] is not None

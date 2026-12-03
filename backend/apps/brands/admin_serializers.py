@@ -14,6 +14,7 @@ class AdminBrandListOutput(serializers.ModelSerializer):
     legalName = serializers.CharField(source="legal_name", allow_blank=True)  # noqa: N815
     logoUrl = serializers.CharField(source="logo_url", allow_null=True)  # noqa: N815
     regVerified = serializers.BooleanField(source="reg_verified")  # noqa: N815
+    kycStatus = serializers.SerializerMethodField()  # noqa: N815
     status = serializers.SerializerMethodField()
     userStatus = serializers.SerializerMethodField()  # noqa: N815
     suspension = serializers.SerializerMethodField()
@@ -34,6 +35,7 @@ class AdminBrandListOutput(serializers.ModelSerializer):
             "industry",
             "gstin",
             "regVerified",
+            "kycStatus",
             "status",
             "userStatus",
             "suspension",
@@ -42,6 +44,11 @@ class AdminBrandListOutput(serializers.ModelSerializer):
             "reportsCount",
             "createdAt",
         )
+
+    def get_kycStatus(self, obj: Brand) -> str:  # noqa: N802
+        from apps.kyc.services import status_of
+
+        return status_of(obj.owner)
 
     def get_status(self, obj: Brand) -> str:
         return obj.owner.status if obj.owner else "active"

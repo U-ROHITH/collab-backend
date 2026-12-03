@@ -432,6 +432,33 @@ def test_admin_order_mark_paid_transitions_and_creates_receipt(creator: APIClien
     assert again.json()["error"]["code"] == "INVALID_STATUS"
 
 
+def test_admin_order_mark_paid_accepts_amount_method_and_utr(creator: APIClient, brand: APIClient) -> None:
+    from apps.messaging.models import Conversation
+    from apps.money.models import PaymentReceipt, PaymentSession
+
+    order = _create_test_order(brand.user, creator.user, status=OrderStatus.AWAITING_PAYMENT)
+    fin_client, fin_admin = _make_admin_client(role=AdminRole.FINANCE)
+    resp = fin_client.post(
+        f"/v1/admin/finance/orders/{order.id}/mark-paid/",
+        {"amount": "11800.00", "amountPaise": order.brand_total_paise, "method": "upi", "utr": "UTR9988776655"},
+        format="json",
+    )
+    assert resp.status_code == 200, resp.json()
+    data = resp.json()["data"]
+    assert data["order"]["status"] == OrderStatus.FUNDED
+    assert data["receipt"]["paymentId"] == "UTR9988776655"
+    assert data["receipt"]["amount"]["amount"] == order.brand_total_paise
+
+    session = PaymentSession.objects.get(order=order)
+    assert session.status == "paid"
+    assert session.metadata["method"] == "upi"
+    assert session.metadata["utr"] == "UTR9988776655"
+    assert PaymentReceipt.objects.filter(order=order, gateway_payment_id="UTR9988776655").exists()
+    assert Conversation.objects.filter(brand=order.brand, creator=order.creator).exists()
+    log = AuditLog.objects.filter(actor=fin_admin, action="order.mark_paid", entity_id=str(order.id)).first()
+    assert log is not None and log.detail["method"] == "upi" and log.detail["utr"] == "UTR9988776655"
+
+
 def test_admin_payout_list_includes_upi_and_mark_sent(make_creator: Any) -> None:
     cr_client = make_creator("Payout Creator", kyc=False)
     cr = cr_client.user.creator

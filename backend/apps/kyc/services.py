@@ -30,9 +30,14 @@ def status_of(user: User | None) -> str:
     return KycStatus.REJECTED if kyc.status == KycStatus.ACTION_NEEDED else kyc.status
 
 
+def is_kyc_enforced() -> bool:
+    """True when either KYC_ENFORCED or REQUIRE_KYC is enabled."""
+    return bool(getattr(settings, "KYC_ENFORCED", False) or getattr(settings, "REQUIRE_KYC", False))
+
+
 def require_verified(user: User) -> None:
-    """Gate for marketplace actions. Raises 403 KYC_REQUIRED unless verified (or enforcement is off)."""
-    if settings.KYC_ENFORCED and status_of(user) != KycStatus.VERIFIED:
+    """Gate for marketplace actions. Raises 403 KYC_REQUIRED unless verified when KYC enforcement is enabled."""
+    if is_kyc_enforced() and status_of(user) != KycStatus.VERIFIED:
         raise KycRequired()
 
 
@@ -42,12 +47,10 @@ class CounterpartyKycPending(DomainError):
 
 
 def require_order_parties_verified(*, actor: User, brand_owner: User | None, creator_user: User | None) -> None:
-    """Every order needs both sides verified, whichever route creates it (bid select, offer accept, checkout).
-    The caller gets 403 KYC_REQUIRED for their own KYC, 422 COUNTERPARTY_KYC_PENDING for the other side's."""
-    if not settings.KYC_ENFORCED:
+    """When KYC enforcement is enabled, every order needs both parties verified."""
+    if not is_kyc_enforced():
         return
     parties = [("brand", brand_owner), ("creator", creator_user)]
-    # Check the caller first so an unverified actor always gets 403 KYC_REQUIRED before a 422 counterparty error.
     ordered = sorted(parties, key=lambda item: 0 if (item[1] is not None and item[1].pk == actor.pk) else 1)
     for role, party in ordered:
         if party is None or status_of(party) != KycStatus.VERIFIED:

@@ -627,9 +627,12 @@ class AdminOrderMarkPaidView(APIView):
         inp.is_valid(raise_exception=True)
         v = inp.validated_data
         payment_ref = (
-            (v.get("paymentReference") or v.get("reference") or "").strip()
+            (v.get("utr") or v.get("paymentReference") or v.get("reference") or "").strip()
             or f"manual_pay_{uuid.uuid4().hex[:16]}"
         )
+        method = (v.get("method") or "manual").strip() or "manual"
+        reported_amount = v.get("amount")
+        amount_paise_input = v.get("amountPaise")
         note = (v.get("note") or v.get("reason") or "").strip()
 
         with transaction.atomic():
@@ -647,6 +650,8 @@ class AdminOrderMarkPaidView(APIView):
                     code="INVALID_STATUS",
                 )
 
+            paid_amount_paise = amount_paise_input if amount_paise_input is not None else order.brand_total_paise
+
             order = system_event(
                 order_id=order.id,
                 event="fund",
@@ -655,9 +660,12 @@ class AdminOrderMarkPaidView(APIView):
 
             now = timezone.now()
             session = PaymentSession.objects.select_for_update().filter(order=order, status="created").first()
-            manual_meta = {
+            manual_meta: dict[str, object] = {
                 "markedPaidBy": str(request.user.id),
                 "reference": payment_ref,
+                "utr": payment_ref,
+                "method": method,
+                **({"reportedAmount": str(reported_amount)} if reported_amount is not None else {}),
                 **({"note": note} if note else {}),
             }
             if session is not None:
@@ -670,7 +678,7 @@ class AdminOrderMarkPaidView(APIView):
                     order=order,
                     gateway="manual",
                     gateway_order_id=f"manual_ord_{uuid.uuid4().hex[:16]}",
-                    amount_paise=order.brand_total_paise,
+                    amount_paise=paid_amount_paise,
                     currency="INR",
                     status="paid",
                     metadata={"orderIds": [str(order.id)], **manual_meta},
@@ -684,7 +692,7 @@ class AdminOrderMarkPaidView(APIView):
                     brand=order.brand,
                     gateway_payment_id=payment_ref,
                     gateway_signature="",
-                    amount_paise=order.brand_total_paise,
+                    amount_paise=paid_amount_paise,
                     currency="INR",
                     status="succeeded",
                     receipt_number=receipt_number,
@@ -698,8 +706,11 @@ class AdminOrderMarkPaidView(APIView):
                 target=order,
                 detail={
                     "reference": payment_ref,
+                    "utr": payment_ref,
+                    "method": method,
                     "receiptNumber": receipt.receipt_number,
-                    "amountPaise": order.brand_total_paise,
+                    "amountPaise": paid_amount_paise,
+                    **({"reportedAmount": str(reported_amount)} if reported_amount is not None else {}),
                     **({"note": note} if note else {}),
                 },
             )
