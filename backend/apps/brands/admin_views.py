@@ -28,7 +28,7 @@ class AdminBrandListView(APIView):
 
     @extend_schema(
         parameters=[
-            OpenApiParameter("q", str, description="Search by name, legal name, owner email", required=False),
+            OpenApiParameter("q", str, description="Search by name, legal name, owner email, phone", required=False),
             OpenApiParameter("status", str, description="User status: active, suspended, deactivated", required=False),
             OpenApiParameter("verified", bool, description="Filter registered verified brands", required=False),
             OpenApiParameter(
@@ -55,6 +55,7 @@ class AdminBrandListView(APIView):
                 Q(name__icontains=q)
                 | Q(legal_name__icontains=q)
                 | Q(owner__email__icontains=q)
+                | Q(owner__phone__icontains=q)
             )
 
         # Status

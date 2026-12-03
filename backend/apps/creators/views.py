@@ -48,9 +48,10 @@ class CreatorMeView(APIView):
 
     @extend_schema(request=CreatorProfileInput, responses=CreatorSelfOutput)
     def patch(self, request: Request) -> Response:
-        data = CreatorProfileInput(data=request.data, partial=True)
+        creator = _my_creator(request)
+        data = CreatorProfileInput(data=request.data, partial=True, context={"user": creator.user or request.user})
         data.is_valid(raise_exception=True)
-        creator = services.update_creator_profile(creator=_my_creator(request), data=data.validated_data)
+        creator = services.update_creator_profile(creator=creator, data=data.validated_data)
         return Response(CreatorSelfOutput(creator).data)
 
 

@@ -42,6 +42,8 @@ class AdminCategoryMergeInput(StrictSerializer):
 
 class AdminCreatorListOutput(serializers.ModelSerializer):
     userId = serializers.UUIDField(source="user_id", read_only=True)  # noqa: N815
+    email = serializers.SerializerMethodField()
+    phone = serializers.SerializerMethodField()
     displayName = serializers.CharField(source="display_name")  # noqa: N815
     avatarUrl = serializers.CharField(source="avatar_url", allow_null=True)  # noqa: N815
     primaryPlatform = serializers.CharField(source="primary_platform", allow_null=True)  # noqa: N815
@@ -61,6 +63,8 @@ class AdminCreatorListOutput(serializers.ModelSerializer):
         fields = (
             "id",
             "userId",
+            "email",
+            "phone",
             "slug",
             "displayName",
             "avatarUrl",
@@ -79,6 +83,12 @@ class AdminCreatorListOutput(serializers.ModelSerializer):
             "reportsCount",
             "createdAt",
         )
+
+    def get_email(self, obj: Creator) -> str | None:
+        return obj.user.email if obj.user else None
+
+    def get_phone(self, obj: Creator) -> str | None:
+        return obj.user.phone if obj.user else None
 
     def get_status(self, obj: Creator) -> str:
         return obj.user.status if obj.user else "active"

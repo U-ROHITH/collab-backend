@@ -19,6 +19,7 @@ from apps.identity.serializers import (
     GoogleSignInInput,
     LoginInput,
     MeOutput,
+    MeUpdateInput,
     OtpRequestInput,
     OtpRequestOutput,
     OtpVerifyInput,
@@ -216,6 +217,14 @@ class MeView(APIView):
     @extend_schema(responses=MeOutput)
     def get(self, request: Request) -> Response:
         return Response(MeOutput(request.user).data)
+
+    @extend_schema(request=MeUpdateInput, responses=MeOutput)
+    def patch(self, request: Request) -> Response:
+        data = MeUpdateInput(data=request.data, context={"user": request.user})
+        data.is_valid(raise_exception=True)
+        v = data.validated_data
+        user = services.update_me(user=request.user, full_name=v.get("fullName"), phone=v.get("phone"))
+        return Response(MeOutput(user).data)
 
 
 class SignupCompleteView(APIView):

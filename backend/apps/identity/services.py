@@ -392,25 +392,19 @@ def _set_password_everywhere(user: User, password: str, *, action: str) -> None:
 
 
 def update_user_phone(*, user: User, raw_phone: str | None) -> User:
-    """Validate, normalize, and update a user's mobile number, enforcing global uniqueness."""
-    cleaned = (raw_phone or "").strip()
-    if not cleaned:
-        if not user.email:
-            raise DomainError("Add an email address before removing your mobile number.", code="INVALID_PHONE")
-        norm_phone: str | None = None
-    else:
-        norm_phone = normalize_phone(cleaned)
+    """Validate, normalize, and update a user's mobile number, enforcing global uniqueness (cannot be cleared)."""
+    norm_phone = normalize_phone(raw_phone or "")
 
     if user.phone == norm_phone:
         return user
 
-    if norm_phone and User.objects.filter(phone=norm_phone).exclude(pk=user.pk).exists():
+    if User.objects.filter(phone=norm_phone).exclude(pk=user.pk).exists():
         raise Conflict("An account with this mobile number already exists.", code="USER_EXISTS")
 
     try:
         with transaction.atomic():
             locked = User.objects.select_for_update().get(pk=user.pk)
-            if norm_phone and User.objects.filter(phone=norm_phone).exclude(pk=locked.pk).exists():
+            if User.objects.filter(phone=norm_phone).exclude(pk=locked.pk).exists():
                 raise Conflict("An account with this mobile number already exists.", code="USER_EXISTS")
             locked.phone = norm_phone
             locked.save(update_fields=["phone", "updated_at"])
@@ -419,12 +413,25 @@ def update_user_phone(*, user: User, raw_phone: str | None) -> User:
                 action="user.phone_updated",
                 entity_type="user",
                 entity_id=str(locked.pk),
-                metadata={"hasPhone": bool(norm_phone)},
+                metadata={"hasPhone": True},
             )
     except IntegrityError:
         raise Conflict("An account with this mobile number already exists.", code="USER_EXISTS") from None
 
     user.phone = norm_phone
+    return user
+
+
+def update_me(*, user: User, full_name: str | None = None, phone: str | None = None) -> User:
+    """Update caller's own basic identity fields (`phone`, `fullName`) atomically."""
+    with transaction.atomic():
+        if phone is not None:
+            update_user_phone(user=user, raw_phone=phone)
+        if full_name is not None:
+            locked = User.objects.select_for_update().get(pk=user.pk)
+            locked.full_name = full_name
+            locked.save(update_fields=["full_name", "updated_at"])
+            user.full_name = full_name
     return user
 
 

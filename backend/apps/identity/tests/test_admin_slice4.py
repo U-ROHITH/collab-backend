@@ -725,6 +725,12 @@ def test_direct_register_without_otp_and_login_parity() -> None:
     pub = anon.get("/v1/creators/").json()["data"][0]
     assert "email" not in pub and "phone" not in pub
 
+    # Clearing phone to empty or null is disallowed for all users (email+phone or SMS-only)
+    clear_email_user = brand_client.patch("/v1/brands/me/", {"phone": ""}, format="json")
+    assert clear_email_user.status_code == 422 and clear_email_user.json()["error"]["code"] == "INVALID_PHONE"
+    assert creator_client.patch("/v1/creators/me/", {"phone": None}, format="json").status_code == 422
+    assert brand_client.patch("/v1/auth/me/", {"phone": ""}, format="json").status_code == 422
+
     # SMS-only user (no email) cannot clear phone via profile patch
     sms_user = User.objects.create_user(phone="+919876500111", role=Role.CREATOR)
     Creator.objects.create(user=sms_user, display_name="SMS Creator", slug="sms-creator-test")
@@ -734,6 +740,72 @@ def test_direct_register_without_otp_and_login_parity() -> None:
     sms_client.credentials(HTTP_AUTHORIZATION=f"Bearer {issue_tokens(sms_user).access}")
     clear_resp = sms_client.patch("/v1/creators/me/", {"phone": ""}, format="json")
     assert clear_resp.status_code == 422 and clear_resp.json()["error"]["code"] == "INVALID_PHONE"
+
+
+def test_required_phone_on_phoneless_profiles_super_admin_visibility_and_privacy(
+    make_brand: Any, make_creator: Any, campaign_payload: dict[str, Any]
+) -> None:
+    from apps.identity.services import complete_signup, issue_tokens
+
+    sa_client, _ = _make_admin_client(role=AdminRole.SUPER_ADMIN)
+
+    # 1. Google/email-OTP creator & brand without user.phone cannot save /creators/me/, /brands/me/, or /auth/me/
+    g_creator_u = User.objects.create_user(email="gcreator@example.com")
+    complete_signup(user=g_creator_u, role=Role.CREATOR, full_name="G Creator", display_name="G Creator")
+    g_creator_c = APIClient()
+    g_creator_c.credentials(HTTP_AUTHORIZATION=f"Bearer {issue_tokens(g_creator_u).access}")
+
+    c_miss = g_creator_c.patch("/v1/creators/me/", {"bio": "No phone yet"}, format="json")
+    assert c_miss.status_code == 400 and "phone" in c_miss.json()["error"]["details"]
+    me_miss = g_creator_c.patch("/v1/auth/me/", {"fullName": "Updated"}, format="json")
+    assert me_miss.status_code == 400 and "phone" in me_miss.json()["error"]["details"]
+
+    # Providing valid +91 phone unlocks creator profile & /v1/auth/me/
+    c_ok = g_creator_c.patch("/v1/creators/me/", {"bio": "Now has phone", "phone": "98765 55444"}, format="json")
+    assert c_ok.status_code == 200 and c_ok.json()["data"]["phone"] == "+919876555444"
+    assert g_creator_c.get("/v1/auth/me/").json()["data"]["phone"] == "+919876555444"
+
+    g_brand_u = User.objects.create_user(email="gbrand@example.com")
+    complete_signup(user=g_brand_u, role=Role.BRAND, full_name="G Brand", brand_name="G Brand Co")
+    g_brand_c = APIClient()
+    g_brand_c.credentials(HTTP_AUTHORIZATION=f"Bearer {issue_tokens(g_brand_u).access}")
+
+    b_miss = g_brand_c.patch("/v1/brands/me/", {"industry": "Tech"}, format="json")
+    assert b_miss.status_code == 400 and "phone" in b_miss.json()["error"]["details"]
+    b_dup = g_brand_c.patch("/v1/brands/me/", {"industry": "Tech", "phone": "+919876555444"}, format="json")
+    assert b_dup.status_code == 409 and b_dup.json()["error"]["code"] == "USER_EXISTS"
+
+    b_ok = g_brand_c.patch("/v1/brands/me/", {"industry": "Tech", "phone": "+919876555333"}, format="json")
+    assert b_ok.status_code == 200 and b_ok.json()["data"]["phone"] == "+919876555333"
+    me_upd = g_brand_c.patch("/v1/auth/me/", {"phone": "9876555334", "fullName": "G Brand Updated"}, format="json")
+    assert me_upd.status_code == 200 and me_upd.json()["data"]["phone"] == "+919876555334"
+
+    # 2. Super Admin creators & brands list/detail both expose phone & email, and brand list searches by phone
+    c_list = sa_client.get("/v1/admin/users/creators/?q=9876555444").json()["data"]
+    assert len(c_list) == 1 and c_list[0]["phone"] == "+919876555444" and c_list[0]["email"] == "gcreator@example.com"
+    c_det = sa_client.get(f"/v1/admin/users/creators/{g_creator_u.creator.id}/").json()["data"]
+    assert c_det["phone"] == "+919876555444" and c_det["email"] == "gcreator@example.com"
+
+    b_list = sa_client.get("/v1/admin/users/brands/?q=9876555334").json()["data"]
+    assert len(b_list) == 1 and b_list[0]["phone"] == "+919876555334" and b_list[0]["email"] == "gbrand@example.com"
+    b_det = sa_client.get(f"/v1/admin/users/brands/{g_brand_u.brand.id}/").json()["data"]
+    assert b_det["phone"] == "+919876555334" and b_det["email"] == "gbrand@example.com"
+
+    # 3. Cross-side privacy: brand never sees creator phone; creator never sees brand phone
+    brand = make_brand("Private Brand")
+    creator = make_creator("Private Creator")
+    camp = brand.post("/v1/campaigns/", campaign_payload, format="json").json()["data"]
+    bid = creator.post(
+        f"/v1/campaigns/{camp['id']}/bids/", {"price": 700_000, "message": "hi", "deliveryDays": 3}, format="json"
+    ).json()["data"]
+    order = brand.post(f"/v1/campaigns/{camp['id']}/bids/{bid['id']}/select/").json()["data"]
+
+    assert "phone" not in brand.get(f"/v1/creators/{creator.user.creator.id}/").json()["data"]
+    assert "phone" not in brand.get(f"/v1/campaigns/{camp['id']}/bids/").json()["data"][0]["creator"]
+    assert "phone" not in creator.get(f"/v1/brands/{brand.user.brand.id}/").json()["data"]
+    assert "phone" not in creator.get(f"/v1/campaigns/{camp['id']}/").json()["data"]
+    assert brand.user.phone not in str(creator.get(f"/v1/orders/{order['id']}/").content)
+    assert creator.user.phone not in str(brand.get(f"/v1/orders/{order['id']}/").content)
 
 
 def test_admin_direct_password_reset_api_and_ops_view(creator: APIClient) -> None:
@@ -873,20 +945,19 @@ def test_admin_kyc_remind_and_direct_approve_endpoints_and_kyc_status_exposure(
     brand_c.user.email = "brand_remind@linkloom.test"
     brand_c.user.save(update_fields=["email"])
 
-    # 1. Normalized kycStatus appears on creator & brand admin list and detail endpoints
+    # 1. Normalized kycStatus + phone appear on creator & brand admin list and detail endpoints
     KycProfile.objects.create(user=brand_c.user, status=KycStatus.ACTION_NEEDED)
     b_list = ts_client.get("/v1/admin/users/brands/").json()["data"]
     b_item = next(x for x in b_list if x["id"] == str(brand_c.user.brand.id))
-    assert b_item["kycStatus"] == "rejected"
-    assert ts_client.get(f"/v1/admin/users/brands/{brand_c.user.brand.id}/").json()["data"]["kycStatus"] == "rejected"
+    assert b_item["kycStatus"] == "rejected" and b_item["phone"] == brand_c.user.phone
+    b_detail = ts_client.get(f"/v1/admin/users/brands/{brand_c.user.brand.id}/").json()["data"]
+    assert b_detail["kycStatus"] == "rejected" and b_detail["phone"] == brand_c.user.phone
 
     c_list = ts_client.get("/v1/admin/users/creators/").json()["data"]
     c_item = next(x for x in c_list if x["id"] == str(creator_c.user.creator.id))
-    assert c_item["kycStatus"] == "not_started"
-    assert (
-        ts_client.get(f"/v1/admin/users/creators/{creator_c.user.creator.id}/").json()["data"]["kycStatus"]
-        == "not_started"
-    )
+    assert c_item["kycStatus"] == "not_started" and c_item["phone"] == creator_c.user.phone
+    c_detail = ts_client.get(f"/v1/admin/users/creators/{creator_c.user.creator.id}/").json()["data"]
+    assert c_detail["kycStatus"] == "not_started" and c_detail["phone"] == creator_c.user.phone
 
     # 2. POST /v1/admin/users/<user_id>/kyc/remind/ permissions, notifications, outbound, audit
     assert (
@@ -921,7 +992,8 @@ def test_admin_kyc_remind_and_direct_approve_endpoints_and_kyc_status_exposure(
         format="json",
     )
     assert r_cr.status_code == 200
-    assert len(sms_sent) == 1 and sms_sent[0][0] == creator_c.user.phone
+    assert len(sms_sent) == 2
+    assert sms_sent[0][0] == brand_c.user.phone and sms_sent[1][0] == creator_c.user.phone
     creator_notifs = creator_c.get("/v1/notifications/?unreadOnly=true").json()["data"]
     assert any(n["type"] == "kyc_reminder" and n["body"] == "Creator KYC nudge" for n in creator_notifs)
 

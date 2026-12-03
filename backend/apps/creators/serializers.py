@@ -468,12 +468,10 @@ class CreatorProfileInput(StrictSerializer):
     def validate_avatar(self, value: str | None) -> str:
         return self._clean_avatar(value)
 
-    def validate_phone(self, value: str | None) -> str | None:
-        if value is None or not value.strip():
-            return None
+    def validate_phone(self, value: str | None) -> str:
         from apps.identity.services import normalize_phone
 
-        return normalize_phone(value)
+        return normalize_phone(value or "")
 
     def validate_upiId(self, value: str | None) -> str:  # noqa: N802
         if not value:
@@ -489,6 +487,9 @@ class CreatorProfileInput(StrictSerializer):
         city, region = attrs.get("city"), attrs.get("region")
         if city is not None and region is not None and len(f"{city.strip()}, {region.strip()}") > 80:
             raise serializers.ValidationError({"location": ["City and region together must be under 80 characters."]})
+        user = self.context.get("user")
+        if user is not None and not getattr(user, "phone", None) and "phone" not in attrs:
+            raise serializers.ValidationError({"phone": ["Mobile number is required."]})
         return attrs
 
 

@@ -11,6 +11,8 @@ from apps.identity.models import UserStatus
 
 class AdminBrandListOutput(serializers.ModelSerializer):
     userId = serializers.UUIDField(source="owner_id", read_only=True)  # noqa: N815
+    email = serializers.SerializerMethodField()
+    phone = serializers.SerializerMethodField()
     legalName = serializers.CharField(source="legal_name", allow_blank=True)  # noqa: N815
     logoUrl = serializers.CharField(source="logo_url", allow_null=True)  # noqa: N815
     regVerified = serializers.BooleanField(source="reg_verified")  # noqa: N815
@@ -28,6 +30,8 @@ class AdminBrandListOutput(serializers.ModelSerializer):
         fields = (
             "id",
             "userId",
+            "email",
+            "phone",
             "name",
             "legalName",
             "logoUrl",
@@ -44,6 +48,12 @@ class AdminBrandListOutput(serializers.ModelSerializer):
             "reportsCount",
             "createdAt",
         )
+
+    def get_email(self, obj: Brand) -> str | None:
+        return obj.owner.email if obj.owner else None
+
+    def get_phone(self, obj: Brand) -> str | None:
+        return obj.owner.phone if obj.owner else None
 
     def get_kycStatus(self, obj: Brand) -> str:  # noqa: N802
         from apps.kyc.services import status_of

@@ -147,12 +147,16 @@ class BrandInput(StrictSerializer):
             raise serializers.ValidationError("Enter a valid 21-character CIN (e.g. U12345MH2020PTC123456).")
         return val
 
-    def validate_phone(self, value: str | None) -> str | None:
-        if value is None or not value.strip():
-            return None
+    def validate_phone(self, value: str | None) -> str:
         from apps.identity.services import normalize_phone
 
-        return normalize_phone(value)
+        return normalize_phone(value or "")
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        user = self.context.get("user")
+        if user is not None and not getattr(user, "phone", None) and "phone" not in attrs:
+            raise serializers.ValidationError({"phone": ["Mobile number is required."]})
+        return attrs
 
 
 class ListOutput(serializers.ModelSerializer):

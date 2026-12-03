@@ -92,6 +92,28 @@ class MeOutput(serializers.ModelSerializer):
         return str(profile.id) if profile else None
 
 
+class MeUpdateInput(StrictSerializer):
+    phone = serializers.CharField(max_length=20, required=False, allow_blank=True, allow_null=True)
+    fullName = serializers.CharField(max_length=120, required=False)  # noqa: N815
+
+    def validate_phone(self, value: str | None) -> str:
+        from apps.identity.services import normalize_phone
+
+        return normalize_phone(value or "")
+
+    def validate_fullName(self, value: str) -> str:  # noqa: N802
+        cleaned = value.strip()
+        if not cleaned:
+            raise serializers.ValidationError("Enter your full name.")
+        return cleaned
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        user = self.context.get("user")
+        if user is not None and not getattr(user, "phone", None) and "phone" not in attrs:
+            raise serializers.ValidationError({"phone": ["Mobile number is required."]})
+        return attrs
+
+
 class AuthTokensOutput(serializers.Serializer):
     access = serializers.CharField()
     refresh = serializers.CharField()

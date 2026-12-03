@@ -44,9 +44,10 @@ class BrandMeView(APIView):
 
     @extend_schema(request=BrandInput, responses=BrandOutput)
     def patch(self, request: Request) -> Response:
-        data = BrandInput(data=request.data, partial=True)
+        brand = my_brand(request)
+        data = BrandInput(data=request.data, partial=True, context={"user": brand.owner})
         data.is_valid(raise_exception=True)
-        return Response(BrandOutput(services.update_brand(brand=my_brand(request), data=data.validated_data)).data)
+        return Response(BrandOutput(services.update_brand(brand=brand, data=data.validated_data)).data)
 
 
 class ListsView(APIView):
