@@ -77,6 +77,8 @@ class CampaignDetailView(APIView):
     @extend_schema(responses=CampaignOutput)
     @cache_for_guests
     def get(self, request: Request, campaign_id: UUID) -> Response:
+        if getattr(request.user, "role", None) == Role.CREATOR:
+            require_kyc(request.user)
         listed = services.campaigns_listed_for(request.user).select_related("brand", "brand__owner")
         qs = services.with_bid_count(listed)
         campaign = qs.filter(pk=campaign_id).first()

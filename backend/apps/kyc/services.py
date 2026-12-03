@@ -42,8 +42,8 @@ def is_kyc_enforced(user: User | None = None, *, role: str | None = None) -> boo
     if effective_role == "brand":
         return bool(getattr(settings, "BRAND_KYC_ENFORCED", False))
     if effective_role == "creator":
-        return bool(getattr(settings, "CREATOR_KYC_ENFORCED", False))
-    return bool(getattr(settings, "CREATOR_KYC_ENFORCED", False) or getattr(settings, "BRAND_KYC_ENFORCED", False))
+        return bool(getattr(settings, "CREATOR_KYC_ENFORCED", True))
+    return bool(getattr(settings, "CREATOR_KYC_ENFORCED", True) or getattr(settings, "BRAND_KYC_ENFORCED", False))
 
 
 def require_verified(user: User) -> None:
@@ -427,9 +427,22 @@ def approval_side_effects(*, kind: str, user_id: Any, checks: list[dict[str, Any
     from apps.kyc.models import VerificationKind
 
     if kind == VerificationKind.CREATOR:
+        from apps.core.public_cache import invalidate
         from apps.creators.models import ApprovalStatus, Creator
+        from apps.identity.models import Role
 
-        Creator.objects.filter(user_id=user_id).update(approval_status=ApprovalStatus.APPROVED)
+        updated = Creator.objects.filter(user_id=user_id).update(approval_status=ApprovalStatus.APPROVED)
+        if not updated:
+            user = User.objects.filter(pk=user_id, role=Role.CREATOR).first()
+            if user is not None:
+                from apps.creators.services import create_creator_for_user
+
+                creator = create_creator_for_user(
+                    user=user,
+                    display_name=user.full_name or (user.email or "").split("@")[0] or "Creator",
+                )
+                Creator.objects.filter(pk=creator.pk).update(approval_status=ApprovalStatus.APPROVED)
+        invalidate()
     elif kind == VerificationKind.BRAND:
         gstin_checked = any(c.get("key") == "gstin_pan_match" and c.get("result") == "pass" for c in checks or [])
         if gstin_checked:

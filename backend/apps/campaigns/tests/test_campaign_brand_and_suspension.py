@@ -32,6 +32,8 @@ def brand_owner() -> User:
 
 @pytest.fixture
 def creator_user() -> User:
+    from apps.kyc.models import KycProfile, KycStatus
+
     user = User.objects.create(
         email="creator@test.com",
         phone="+919876543211",
@@ -44,6 +46,7 @@ def creator_user() -> User:
         display_name="Test Creator",
         approval_status=ApprovalStatus.APPROVED,
     )
+    KycProfile.objects.create(user=user, status=KycStatus.VERIFIED)
     return user
 
 
@@ -126,9 +129,9 @@ def test_suspended_brand_campaigns_are_hidden(brand_owner: User, creator_user: U
 def test_creator_can_rebid_after_withdrawing_bid(brand_owner: User, creator_user: User) -> None:
     from apps.kyc.models import KycProfile, KycStatus
 
-    KycProfile.objects.create(
+    KycProfile.objects.update_or_create(
         user=creator_user,
-        status=KycStatus.VERIFIED,
+        defaults={"status": KycStatus.VERIFIED},
     )
 
     brand = brand_owner.brand

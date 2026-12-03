@@ -12,6 +12,9 @@ from apps.campaigns.models import Bid, BidStatus, Campaign, CampaignStatus, Mode
 from apps.core.exceptions import Conflict, DomainError, NotFound
 from apps.creators.models import Creator
 from apps.identity.models import Role, User, UserStatus
+from apps.kyc.models import KycStatus
+from apps.kyc.services import is_kyc_enforced
+from apps.kyc.services import status_of as kyc_status_of
 from apps.notifications.services import notify
 
 _CAMPAIGN_FIELDS = {
@@ -44,11 +47,21 @@ def public_open_campaigns() -> QuerySet[Campaign]:
     )
 
 
+def _creator_blocked_by_kyc(user: User | None) -> bool:
+    return (
+        getattr(user, "role", None) == Role.CREATOR
+        and is_kyc_enforced(user)
+        and kyc_status_of(user) != KycStatus.VERIFIED
+    )
+
+
 def sees_full_campaigns(user: User | None) -> bool:
-    """Brands (own campaigns) and approved creators get full details; everyone else gets the guest view."""
+    """Brands and approved, KYC-verified creators get full details; everyone else gets the guest view."""
     role = getattr(user, "role", None)
     if role == Role.BRAND:
         return True
+    if _creator_blocked_by_kyc(user):
+        return False
     creator = getattr(user, "creator", None) if role == Role.CREATOR else None
     return bool(creator and creator.is_approved)
 
@@ -62,7 +75,9 @@ def campaigns_visible_to(user: User | None) -> QuerySet[Campaign]:
 
 
 def campaigns_listed_for(user: User | None) -> QuerySet[Campaign]:
-    """GET /campaigns/: guests, unapproved creators and users mid-signup get the public open list."""
+    """GET /campaigns/: unverified creators see none when creator KYC is enforced; guests get public open list."""
+    if _creator_blocked_by_kyc(user):
+        return Campaign.objects.none()
     if getattr(user, "role", None) == Role.BRAND or sees_full_campaigns(user):
         return campaigns_visible_to(user)
     return public_open_campaigns()
