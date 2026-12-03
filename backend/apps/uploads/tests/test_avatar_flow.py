@@ -61,12 +61,14 @@ def test_creator_avatar_upload_and_auth_me(creator: Any, fake_storage: Any) -> N
     assert public_url
 
     # Check /v1/auth/me/ has avatarUrl
+    from apps.creators.tests.test_avatar_visibility import _assert_signed_match
+
     me_after = creator.get("/v1/auth/me/").json()["data"]
-    assert me_after["avatarUrl"] == public_url
+    _assert_signed_match(me_after["avatarUrl"], public_url)
 
     # Check /v1/creators/me/ has avatarUrl
     cr_after = creator.get("/v1/creators/me/").json()["data"]
-    assert cr_after["avatarUrl"] == public_url
+    _assert_signed_match(cr_after["avatarUrl"], public_url)
 
 
 def test_brand_avatar_upload_and_auth_me(brand: Any, fake_storage: Any) -> None:
@@ -84,13 +86,15 @@ def test_brand_avatar_upload_and_auth_me(brand: Any, fake_storage: Any) -> None:
     public_url = done.json()["data"]["url"]
 
     # Check /v1/auth/me/ has avatarUrl
+    from apps.creators.tests.test_avatar_visibility import _assert_signed_match
+
     me = brand.get("/v1/auth/me/").json()["data"]
-    assert me["avatarUrl"] == public_url
+    _assert_signed_match(me["avatarUrl"], public_url)
 
     # Check /v1/brands/me/ has logoUrl and avatarUrl
     b_me = brand.get("/v1/brands/me/").json()["data"]
-    assert b_me["logoUrl"] == public_url
-    assert b_me["avatarUrl"] == public_url
+    _assert_signed_match(b_me["logoUrl"], public_url)
+    assert b_me["avatarUrl"] == b_me["logoUrl"]
 
 
 def test_patch_creator_avatar_url_and_upload_id(creator: Any, anon: Any, fake_storage: Any) -> None:

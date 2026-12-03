@@ -122,7 +122,9 @@ def bids_of(user: User) -> QuerySet[Bid]:
 
 def _check_budget(min_p: int, max_p: int) -> None:
     if min_p > max_p:
-        raise DomainError("Minimum budget can't exceed maximum budget.", code="INVALID_BUDGET")
+        from rest_framework.exceptions import ValidationError
+
+        raise ValidationError({"budgetMin": ["Minimum budget cannot exceed maximum budget."]})
 
 
 def create_campaign(*, brand: Brand, data: dict[str, Any]) -> Campaign:
@@ -252,9 +254,14 @@ def _open_campaign_for_bidding(campaign_id: UUID) -> Campaign:
 
 
 def _check_bid_price(campaign: Campaign, price_paise: int | None) -> None:
-    if price_paise is not None and campaign.budget_max_paise is not None and price_paise > campaign.budget_max_paise:
-        from rest_framework.exceptions import ValidationError
+    if price_paise is None:
+        return
+    from rest_framework.exceptions import ValidationError
 
+    if price_paise < 100_000:
+        raise ValidationError({"price": ["Bid price must be at least ₹1,000."]})
+    max_paise = campaign.budget_max_paise if campaign.budget_max_paise is not None else 100_000_000
+    if price_paise > max_paise:
         raise ValidationError({"price": ["Bid price cannot exceed the campaign's maximum budget."]})
 
 

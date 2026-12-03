@@ -174,7 +174,11 @@ class PackageInput(StrictSerializer):
     description = serializers.CharField(max_length=2000, required=False, allow_blank=True)
     platform = serializers.ChoiceField(choices=Platform.choices)
     deliverables = serializers.CharField(max_length=200)
-    price = MoneyField(help_text="Integer paise")
+    price = MoneyField(
+        min_value=100_000,
+        max_value=10_000_000,
+        help_text="Integer paise (₹1,000 to ₹1,00,000)",
+    )
     deliveryDays = serializers.IntegerField(min_value=1, max_value=90)  # noqa: N815
     active = serializers.BooleanField(required=False)
 

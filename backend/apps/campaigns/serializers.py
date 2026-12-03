@@ -106,11 +106,18 @@ class CampaignInput(StrictSerializer):
     brief = serializers.CharField(max_length=5000)
     platform = serializers.ChoiceField(choices=Platform.choices)
     deliverables = serializers.CharField(max_length=200)
-    budgetMin = MoneyField()  # noqa: N815
-    budgetMax = MoneyField()  # noqa: N815
+    budgetMin = MoneyField(min_value=100_000, max_value=100_000_000)  # noqa: N815
+    budgetMax = MoneyField(min_value=100_000, max_value=100_000_000)  # noqa: N815
     closesAt = EndOfDayDateField(help_text="YYYY-MM-DD; bidding closes at the end of that day (IST)")  # noqa: N815
     status = serializers.ChoiceField(choices=[CampaignStatus.DRAFT, CampaignStatus.OPEN], default=CampaignStatus.OPEN)
     usageRights = UsageRightsSerializer()  # noqa: N815
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        b_min = attrs.get("budgetMin")
+        b_max = attrs.get("budgetMax")
+        if b_min is not None and b_max is not None and b_min > b_max:
+            raise serializers.ValidationError({"budgetMin": ["Minimum budget cannot exceed maximum budget."]})
+        return attrs
 
 
 class BidOutput(serializers.ModelSerializer):
@@ -144,7 +151,7 @@ class BidOutput(serializers.ModelSerializer):
 
 
 class BidInput(StrictSerializer):
-    price = MoneyField()
+    price = MoneyField(min_value=100_000, max_value=100_000_000)
     message = serializers.CharField(max_length=2000)
     expectedViews = serializers.IntegerField(min_value=0, required=False, allow_null=True)  # noqa: N815
     deliveryDays = serializers.IntegerField(min_value=1, max_value=90)  # noqa: N815

@@ -45,7 +45,7 @@ class OfferOutput(serializers.ModelSerializer):
 class OfferInput(StrictSerializer):
     creatorId = serializers.UUIDField()  # noqa: N815
     deliverable = serializers.CharField(max_length=200)
-    budget = MoneyField()
+    budget = MoneyField(min_value=100_000, max_value=100_000_000)
     deadline = EndOfDayDateField(help_text="YYYY-MM-DD; due by the end of that day (IST)")
     message = serializers.CharField(max_length=2000)
     usageRights = UsageRightsSerializer()  # noqa: N815

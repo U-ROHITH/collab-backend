@@ -76,7 +76,7 @@ def test_campaign_matrix(world: dict[str, Any], anon: Any) -> None:
     assert guest_view[0]["brief"] is None and guest_view[0]["usageRights"] is None
     assert world["pending"].get(f"/v1/campaigns/{cid}/").json()["data"]["brief"] is None  # guest view too
     r = world["pending"].post(
-        f"/v1/campaigns/{cid}/bids/", {"price": 100_00, "message": "x", "deliveryDays": 1}, format="json"
+        f"/v1/campaigns/{cid}/bids/", {"price": 100_000, "message": "x", "deliveryDays": 1}, format="json"
     )
     assert r.status_code == 404
     # a creator only sees its own bid; other brand sees none
