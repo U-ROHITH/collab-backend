@@ -116,10 +116,14 @@ STORAGES = {
     "staticfiles": {"BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage"},
 }
 
-# Admin login (session + CSRF) needs the public origin when behind Render's proxy.
+# Admin login (session + CSRF) needs the public origin when behind a reverse proxy (Render / Caddy).
 CSRF_TRUSTED_ORIGINS = env.list(
     "CSRF_TRUSTED_ORIGINS",
-    default=["https://linkloom-orcin.vercel.app"],
+    default=[
+        "https://linkloom.burntstack.in",
+        "https://api.linkloom.burntstack.in",
+        "https://linkloom-orcin.vercel.app",
+    ],
 )
 if _render_host := env("RENDER_EXTERNAL_HOSTNAME", default=""):
     CSRF_TRUSTED_ORIGINS.append(f"https://{_render_host}")
@@ -153,7 +157,10 @@ GALLERY_MAX_ITEMS = 12
 # --- CORS -----------------------------------------------------------------------------------
 CORS_ALLOWED_ORIGINS = env.list(
     "CORS_ALLOWED_ORIGINS",
-    default=["https://linkloom-orcin.vercel.app"],
+    default=[
+        "https://linkloom.burntstack.in",
+        "https://linkloom-orcin.vercel.app",
+    ],
 )
 # Optional regex patterns for origin allowlisting (empty by default).
 CORS_ALLOWED_ORIGIN_REGEXES = env.list("CORS_ALLOWED_ORIGIN_REGEXES", default=[])
