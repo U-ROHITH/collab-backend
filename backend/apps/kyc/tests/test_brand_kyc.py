@@ -125,12 +125,13 @@ def test_creators_cant_use_brand_kyc(creator: APIClient) -> None:
     assert creator.get(KYC).status_code == 403
 
 
-def test_unverified_brand_is_never_blocked(
+def test_unverified_brand_blocked_until_kyc_verified(
     new_brand: APIClient, make_creator: Any, campaign_payload: dict[str, Any]
 ) -> None:
     creator = make_creator("Verified Creator")
     campaign = new_brand.post("/v1/campaigns/", campaign_payload, format="json")
-    assert campaign.status_code == 201, campaign.json()
+    assert campaign.status_code == 403 and campaign.json()["error"]["code"] == "KYC_REQUIRED"
+
     offer = {
         "creatorId": str(creator.user.creator.id),
         "deliverable": "1 Reel",
@@ -140,10 +141,18 @@ def test_unverified_brand_is_never_blocked(
         "usageRights": USAGE_RIGHTS,
     }
     sent = new_brand.post("/v1/offers/", offer, format="json")
-    assert sent.status_code == 201, sent.json()
-    # the creator (verified) accepts, which creates an order with an unverified brand
+    assert sent.status_code == 403 and sent.json()["error"]["code"] == "KYC_REQUIRED"
+
+    # Once verified by an admin, the brand can create campaigns and send offers
+    new_brand.post(f"{KYC}pan/", PAN, format="json")
+    _admin().post(f"/v1/admin/verifications/{_verification(new_brand.user).id}/approve/")
+
+    campaign_ok = new_brand.post("/v1/campaigns/", campaign_payload, format="json")
+    assert campaign_ok.status_code == 201, campaign_ok.json()
+    sent_ok = new_brand.post("/v1/offers/", offer, format="json")
+    assert sent_ok.status_code == 201, sent_ok.json()
     accepted = creator.patch(
-        f"/v1/creators/me/offers/{sent.json()['data']['id']}/", {"status": "accepted"}, format="json"
+        f"/v1/creators/me/offers/{sent_ok.json()['data']['id']}/", {"status": "accepted"}, format="json"
     )
     assert accepted.status_code == 200, accepted.json()
     assert accepted.json()["data"]["order"] is not None

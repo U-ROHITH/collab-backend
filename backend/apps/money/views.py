@@ -11,6 +11,7 @@ from apps.core.exceptions import Forbidden, NotFound
 from apps.creators.serializers import money
 from apps.creators.views import _my_creator
 from apps.identity.permissions import IsBrand, IsCreator
+from apps.kyc.services import require_verified as require_kyc
 from apps.money import services
 from apps.money.serializers import (
     CheckoutSessionOutput,
@@ -30,6 +31,7 @@ class CheckoutView(APIView):
 
     @extend_schema(request=PaymentCheckoutInput, responses={201: CheckoutSessionOutput})
     def post(self, request: Request) -> Response:
+        require_kyc(request.user)
         if not getattr(settings, "RAZORPAY_ENABLED", False):
             raise PaymentsNotConfigured()
         data = PaymentCheckoutInput(data=request.data)

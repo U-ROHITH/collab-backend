@@ -176,5 +176,6 @@ class KycOutput(serializers.Serializer):
     )
     rejectionReason = serializers.CharField(allow_null=True)  # noqa: N815
     submittedAt = serializers.DateTimeField(allow_null=True)  # noqa: N815
+    reviewEtaAt = serializers.DateTimeField(required=False, allow_null=True)  # noqa: N815
     steps = _Steps()
     review = KycReviewOutput(required=False, allow_null=True)

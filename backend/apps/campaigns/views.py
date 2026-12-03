@@ -23,6 +23,7 @@ from apps.core.exceptions import NotFound
 from apps.core.public_cache import cache_for_guests
 from apps.identity.models import Role
 from apps.identity.permissions import IsApprovedCreator, IsBrand, IsBrandOrCreator, IsCreator
+from apps.kyc.services import require_verified as require_kyc
 from apps.orders.serializers import OrderOutput
 
 
@@ -60,6 +61,7 @@ class CampaignListCreateView(ListAPIView):
     def post(self, request: Request) -> Response:
         if not IsBrand().has_permission(request, self):
             raise NotFound()
+        require_kyc(request.user)
         data = CampaignInput(data=request.data)
         data.is_valid(raise_exception=True)
         campaign = services.create_campaign(brand=my_brand(request), data=data.validated_data)
@@ -145,6 +147,7 @@ class BidListCreateView(ListAPIView):
     def post(self, request: Request, campaign_id: UUID) -> Response:
         if not IsApprovedCreator().has_permission(request, self):
             raise NotFound()
+        require_kyc(request.user)
         data = BidInput(data=request.data)
         data.is_valid(raise_exception=True)
         bid = services.create_bid(creator=request.user.creator, campaign_id=campaign_id, data=data.validated_data)
@@ -180,5 +183,6 @@ class BidSelectView(APIView):
 
     @extend_schema(request=None, responses={201: OrderOutput})
     def post(self, request: Request, campaign_id: UUID, bid_id: UUID) -> Response:
+        require_kyc(request.user)
         order = services.select_bid(actor=request.user, brand=my_brand(request), campaign_id=campaign_id, bid_id=bid_id)
         return Response(OrderOutput(order, context={"request": request}).data, status=status.HTTP_201_CREATED)

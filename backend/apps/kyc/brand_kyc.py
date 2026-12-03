@@ -54,7 +54,18 @@ def _submit(user: User, kyc: KycProfile, fields: list[str]) -> None:
     kyc.submitted_at = timezone.now()
     kyc.rejection_reason = ""
     kyc.review_message = ""
-    kyc.save(update_fields=[*fields, "status", "submitted_at", "rejection_reason", "review_message", "updated_at"])
+    kyc.requested_items = []
+    kyc.save(
+        update_fields=[
+            *fields,
+            "status",
+            "submitted_at",
+            "rejection_reason",
+            "review_message",
+            "requested_items",
+            "updated_at",
+        ]
+    )
     open_verification(user, kyc, adjust_checks=_relax_missing_steps)
 
 

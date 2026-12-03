@@ -25,8 +25,23 @@ class AdminVerificationUserOutput(serializers.Serializer):
     role = serializers.CharField()
 
 
+def _account_id_for_verification(obj: VerificationRequest) -> str | None:
+    u = obj.user
+    if obj.kind == "creator":
+        from apps.creators.models import Creator
+
+        c = getattr(u, "creator", None) or Creator.objects.filter(user=u).first()
+        return str(c.id) if c else None
+    from apps.brands.models import Brand
+
+    b = getattr(u, "brand", None) or Brand.objects.filter(owner=u).first()
+    return str(b.id) if b else None
+
+
 class AdminVerificationListOutput(serializers.ModelSerializer):
     user = AdminVerificationUserOutput()
+    userId = serializers.CharField(source="user_id")  # noqa: N815
+    account = serializers.SerializerMethodField()
     displayName = serializers.SerializerMethodField()  # noqa: N815
     slaDueAt = serializers.DateTimeField(source="sla_due_at")  # noqa: N815
     submittedAt = serializers.DateTimeField(source="submitted_at")  # noqa: N815
@@ -40,12 +55,17 @@ class AdminVerificationListOutput(serializers.ModelSerializer):
             "kind",
             "status",
             "user",
+            "userId",
+            "account",
             "displayName",
             "slaDueAt",
             "submittedAt",
             "decidedAt",
             "checksSummary",
         )
+
+    def get_account(self, obj: VerificationRequest) -> str | None:
+        return _account_id_for_verification(obj)
 
     def get_displayName(self, obj: VerificationRequest) -> str:  # noqa: N802
         u = obj.user
@@ -196,16 +216,7 @@ class AdminVerificationDetailOutput(serializers.ModelSerializer):
         )
 
     def get_account(self, obj: VerificationRequest) -> str | None:
-        u = obj.user
-        if obj.kind == "creator":
-            from apps.creators.models import Creator
-
-            c = getattr(u, "creator", None) or Creator.objects.filter(user=u).first()
-            return str(c.id) if c else None
-        from apps.brands.models import Brand
-
-        b = getattr(u, "brand", None) or Brand.objects.filter(owner=u).first()
-        return str(b.id) if b else None
+        return _account_id_for_verification(obj)
 
     def get_decidedBy(self, obj: VerificationRequest) -> dict[str, Any] | None:  # noqa: N802
         if not obj.decided_by:
@@ -267,6 +278,8 @@ class AdminVerificationDetailOutput(serializers.ModelSerializer):
         }
 
     def get_kyc(self, obj: VerificationRequest) -> dict[str, Any]:
+        from apps.kyc.models import KycStatus
+
         k = obj.kyc_profile
         doc_url = _signed_url_for_upload(k.id_document) if (k and k.id_document) else None
         upi_masked = k.upi_id_masked or None
@@ -274,26 +287,47 @@ class AdminVerificationDetailOutput(serializers.ModelSerializer):
         bank_masked = (
             upi_masked if bank_kind == "UPI" else (f"XXXXXX{k.bank_account_last4}" if k.bank_account_last4 else None)
         )
+        requested = set(k.requested_items or [])
+        wire_status = KycStatus.REJECTED if k.status == KycStatus.ACTION_NEEDED else k.status
+        pan_data = {
+            "done": k.pan_done and ("pan" not in requested),
+            "name": k.pan_name or None,
+            "nameOnPan": k.pan_name or None,
+            "last4": k.pan_last4 or None,
+            "panLast4": k.pan_last4 or None,
+            "masked": f"XXXXXX{k.pan_last4}" if k.pan_last4 else None,
+        }
+        id_data = {
+            "done": k.id_done and ("id" not in requested),
+            "idType": k.id_type or None,
+            "uploadId": str(k.id_document_id) if k.id_document_id else None,
+            "url": doc_url,
+            "downloadUrl": doc_url,
+        }
+        bank_data = {
+            "done": k.bank_done and ("bank" not in requested),
+            "kind": bank_kind,
+            "holderName": k.bank_holder_name or None,
+            "accountHolderName": k.bank_holder_name or None,
+            "last4": k.bank_account_last4 or None,
+            "accountLast4": k.bank_account_last4 or None,
+            "masked": bank_masked,
+            "ifsc": k.bank_ifsc or None,
+            "upiId": upi_masked,
+            "payoutMethod": k.payout_method or ("upi" if bank_kind == "UPI" else "bank_transfer"),
+        }
 
         return {
-            "pan": {
-                "name": k.pan_name or None,
-                "last4": k.pan_last4 or None,
-                "masked": f"XXXXXX{k.pan_last4}" if k.pan_last4 else None,
-            },
-            "idDocument": {
-                "idType": k.id_type or None,
-                "uploadId": str(k.id_document_id) if k.id_document_id else None,
-                "url": doc_url,
-            },
-            "bank": {
-                "kind": bank_kind,
-                "holderName": k.bank_holder_name or None,
-                "last4": k.bank_account_last4 or None,
-                "masked": bank_masked,
-                "ifsc": k.bank_ifsc or None,
-                "upiId": upi_masked,
-                "payoutMethod": k.payout_method or ("upi" if bank_kind == "UPI" else "bank_transfer"),
+            "status": wire_status,
+            "submittedAt": k.submitted_at or obj.submitted_at,
+            "rejectionReason": k.rejection_reason or (k.review_message[:300] if k.review_message else "") or None,
+            "pan": pan_data,
+            "idDocument": id_data,
+            "bank": bank_data,
+            "steps": {
+                "pan": pan_data,
+                "id": id_data,
+                "bank": bank_data,
             },
         }
 
@@ -375,8 +409,10 @@ class AdminVerificationDetailOutput(serializers.ModelSerializer):
         match_status = name_check.get("result") if name_check else ("pass" if k.pan_verified else "pending")
         return {
             "name": k.pan_name or None,
+            "nameOnPan": k.pan_name or None,
             "holderName": k.pan_name or None,
             "last4": k.pan_last4 or None,
+            "panLast4": k.pan_last4 or None,
             "masked": f"XXXXXX{k.pan_last4}" if k.pan_last4 else None,
             "verified": k.pan_verified,
             "matchStatus": match_status,
@@ -418,7 +454,9 @@ class AdminVerificationDetailOutput(serializers.ModelSerializer):
             "holder": k.bank_holder_name or None,
             "holderName": k.bank_holder_name or None,
             "accountHolder": k.bank_holder_name or None,
+            "accountHolderName": k.bank_holder_name or None,
             "last4": k.bank_account_last4 or None,
+            "accountLast4": k.bank_account_last4 or None,
             "accountNumber": f"XXXXXX{k.bank_account_last4}" if k.bank_account_last4 else None,
             "masked": masked,
             "ifsc": k.bank_ifsc or None,
@@ -490,9 +528,19 @@ class AdminVerificationRejectInput(StrictSerializer):
     note = serializers.CharField(required=False, allow_blank=True, max_length=2000, default="")
 
 
+CREATOR_REQUEST_INFO_KEYS = frozenset({"id", "pan", "bank", "selfie", "soc"})
+BRAND_REQUEST_INFO_KEYS = frozenset({"pan", "id", "bank", "gst", "cin", "per", "mail", "bill"})
+
+
 class AdminVerificationRequestInfoInput(StrictSerializer):
     items = serializers.ListField(child=serializers.CharField(max_length=40), min_length=1)
     message = serializers.CharField(min_length=4, max_length=1000)
+
+    def validate_items(self, value: list[str]) -> list[str]:
+        cleaned = [item.strip() for item in value if item and item.strip()]
+        if not cleaned:
+            raise serializers.ValidationError("Specify at least one requested item.")
+        return list(dict.fromkeys(cleaned))
 
 
 class AdminAuditOutput(serializers.Serializer):
