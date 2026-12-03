@@ -394,14 +394,31 @@ class CreatorDetailOutput(CreatorCardOutput):
 
 
 class CreatorSelfOutput(CreatorCardOutput):
+    email = serializers.SerializerMethodField()
+    phone = serializers.SerializerMethodField()
     approvalStatus = serializers.CharField(source="approval_status")  # noqa: N815
     upiId = serializers.SerializerMethodField()  # noqa: N815
     packages = PackageOutput(many=True, read_only=True)
     gallery = GalleryItemOutput(source="media", many=True, read_only=True)
 
     class Meta(CreatorCardOutput.Meta):
-        # dob and upiId are personal data: only the creator (and admins) see them, never public views.
-        fields = (*CreatorCardOutput.Meta.fields, "dob", "upiId", "approvalStatus", "packages", "gallery")
+        # Personal/account data: only the creator (and admins) see these fields, never public views.
+        fields = (
+            *CreatorCardOutput.Meta.fields,
+            "email",
+            "phone",
+            "dob",
+            "upiId",
+            "approvalStatus",
+            "packages",
+            "gallery",
+        )
+
+    def get_email(self, obj: Creator) -> str | None:
+        return obj.user.email if obj.user else None
+
+    def get_phone(self, obj: Creator) -> str | None:
+        return obj.user.phone if obj.user else None
 
     def get_upiId(self, obj: Creator) -> str | None:  # noqa: N802
         return obj.upi_id or None
@@ -419,6 +436,7 @@ class CreatorProfileInput(StrictSerializer):
     repliesWithin = RepliesWithinField(required=False)  # noqa: N815
     dob = serializers.DateField(required=False, allow_null=True)
     gender = serializers.CharField(max_length=40, required=False, allow_blank=True)
+    phone = serializers.CharField(max_length=20, required=False, allow_blank=True, allow_null=True)
     avatarUrl = serializers.CharField(max_length=500, required=False, allow_blank=True, allow_null=True)  # noqa: N815
     avatar = serializers.CharField(max_length=500, required=False, allow_blank=True, allow_null=True)
     avatarUploadId = serializers.UUIDField(required=False, allow_null=True)  # noqa: N815
@@ -449,6 +467,13 @@ class CreatorProfileInput(StrictSerializer):
 
     def validate_avatar(self, value: str | None) -> str:
         return self._clean_avatar(value)
+
+    def validate_phone(self, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        from apps.identity.services import normalize_phone
+
+        return normalize_phone(value)
 
     def validate_upiId(self, value: str | None) -> str:  # noqa: N802
         if not value:

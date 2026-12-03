@@ -29,12 +29,16 @@ _BRAND_FIELDS = {
 }
 
 
+_SENTINEL = object()
+
+
 def create_brand_for_user(*, user: User, name: str) -> Brand:
     return Brand.objects.create(owner=user, name=name)
 
 
 def update_brand(*, brand: Brand, data: dict[str, Any]) -> Brand:
     data = dict(data)
+    phone = data.pop("phone", _SENTINEL)
     logo_upload_id = data.pop("logoUploadId", None)
     if logo_upload_id:
         from apps.uploads.models import Upload
@@ -75,7 +79,12 @@ def update_brand(*, brand: Brand, data: dict[str, Any]) -> Brand:
         update_fields.append("billing_address")
     update_fields.append("updated_at")
 
-    brand.save(update_fields=update_fields)
+    with transaction.atomic():
+        if phone is not _SENTINEL:
+            from apps.identity.services import update_user_phone
+
+            update_user_phone(user=brand.owner, raw_phone=phone)
+        brand.save(update_fields=update_fields)
     return brand
 
 

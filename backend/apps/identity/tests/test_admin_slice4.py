@@ -628,9 +628,10 @@ def test_admin_campaign_list_output_status_and_note(brand: APIClient, campaign_p
 def test_direct_register_without_otp_and_login_parity() -> None:
     anon = APIClient()
 
-    # Register brand directly without OTP
+    # Register brand directly without OTP (requires both email and phone)
     brand_payload = {
         "email": "DirectBrand@Example.com",
+        "phone": "98765 43210",
         "password": "StrongPassword!2026",
         "confirmPassword": "StrongPassword!2026",
         "role": "brand",
@@ -642,6 +643,7 @@ def test_direct_register_without_otp_and_login_parity() -> None:
     b_data = b_resp.json()["data"]
     assert b_data["access"] and b_data["refresh"]
     assert b_data["user"]["email"] == "directbrand@example.com"
+    assert b_data["user"]["phone"] == "+919876543210"
     assert b_data["user"]["role"] == "brand"
     assert b_data["user"]["needsOnboarding"] is False
     assert b_data["user"]["hasPassword"] is True
@@ -652,6 +654,7 @@ def test_direct_register_without_otp_and_login_parity() -> None:
         "/v1/auth/register/",
         {
             "email": "directcreator@example.com",
+            "phone": "09876543211",
             "password": "StrongPassword!2026",
             "confirmPassword": "StrongPassword!2026",
             "role": "creator",
@@ -662,22 +665,75 @@ def test_direct_register_without_otp_and_login_parity() -> None:
     )
     assert c_resp.status_code == 201, c_resp.json()
     assert c_resp.json()["data"]["user"]["role"] == "creator"
+    assert c_resp.json()["data"]["user"]["phone"] == "+919876543211"
     assert Creator.objects.get(user__email="directcreator@example.com").display_name == "Rohan Creates"
 
-    # Duplicate email returns 409 USER_EXISTS
-    dup = anon.post("/v1/auth/register/", brand_payload, format="json")
-    assert dup.status_code == 409 and dup.json()["error"]["code"] == "USER_EXISTS"
+    # Missing phone or email -> 400 VALIDATION_ERROR; invalid phone -> 422 INVALID_PHONE
+    no_phone = {k: v for k, v in brand_payload.items() if k != "phone"}
+    no_phone_resp = anon.post("/v1/auth/register/", {**no_phone, "email": "nophone@example.com"}, format="json")
+    assert no_phone_resp.status_code == 400 and "phone" in no_phone_resp.json()["error"]["details"]
+    no_email = {k: v for k, v in brand_payload.items() if k != "email"}
+    no_email_resp = anon.post("/v1/auth/register/", {**no_email, "phone": "9876543219"}, format="json")
+    assert no_email_resp.status_code == 400 and "email" in no_email_resp.json()["error"]["details"]
+    bad_phone_resp = anon.post(
+        "/v1/auth/register/",
+        {**brand_payload, "email": "badphone@example.com", "phone": "12345"},
+        format="json",
+    )
+    assert bad_phone_resp.status_code == 422 and bad_phone_resp.json()["error"]["code"] == "INVALID_PHONE"
 
-    # Registered user can immediately log in via /v1/auth/login/ and read /v1/auth/me/
+    # Duplicate email or duplicate phone -> 409 USER_EXISTS
+    dup_email = anon.post("/v1/auth/register/", {**brand_payload, "phone": "9876543218"}, format="json")
+    assert dup_email.status_code == 409 and dup_email.json()["error"]["code"] == "USER_EXISTS"
+    dup_phone = anon.post(
+        "/v1/auth/register/",
+        {**brand_payload, "email": "fresh@example.com", "phone": "+91 98765-43210"},
+        format="json",
+    )
+    assert dup_phone.status_code == 409 and dup_phone.json()["error"]["code"] == "USER_EXISTS"
+
+    # Registered user can log in with either email or phone, and read/update phone on /brands/me/ and /creators/me/
     login_resp = anon.post(
         "/v1/auth/login/",
-        {"identifier": "directbrand@example.com", "password": "StrongPassword!2026"},
+        {"identifier": "9876543210", "password": "StrongPassword!2026"},
         format="json",
     )
     assert login_resp.status_code == 200, login_resp.json()
-    client = APIClient()
-    client.credentials(HTTP_AUTHORIZATION=f"Bearer {login_resp.json()['data']['access']}")
-    assert client.get("/v1/brands/me/").status_code == 200
+    brand_client = APIClient()
+    brand_client.credentials(HTTP_AUTHORIZATION=f"Bearer {login_resp.json()['data']['access']}")
+    b_me = brand_client.get("/v1/brands/me/").json()["data"]
+    assert b_me["email"] == "directbrand@example.com" and b_me["phone"] == "+919876543210"
+
+    # Brand profile update: rejecting duplicate/invalid phone, updating valid phone
+    assert (
+        brand_client.patch("/v1/brands/me/", {"phone": "+919876543211"}, format="json").status_code == 409
+    )
+    assert brand_client.patch("/v1/brands/me/", {"phone": "12345"}, format="json").status_code == 422
+    b_upd = brand_client.patch("/v1/brands/me/", {"phone": "98765 43299"}, format="json")
+    assert b_upd.status_code == 200 and b_upd.json()["data"]["phone"] == "+919876543299"
+
+    # Creator profile read/update (public creator endpoints must NOT leak email/phone)
+    creator_client = APIClient()
+    creator_client.credentials(HTTP_AUTHORIZATION=f"Bearer {c_resp.json()['data']['access']}")
+    c_me = creator_client.get("/v1/creators/me/").json()["data"]
+    assert c_me["email"] == "directcreator@example.com" and c_me["phone"] == "+919876543211"
+    c_upd = creator_client.patch("/v1/creators/me/", {"phone": "98765 43288"}, format="json")
+    assert c_upd.status_code == 200 and c_upd.json()["data"]["phone"] == "+919876543288"
+    assert creator_client.patch("/v1/creators/me/", {"phone": "+919876543299"}, format="json").status_code == 409
+
+    Creator.objects.filter(user__email="directcreator@example.com").update(approval_status="approved")
+    pub = anon.get("/v1/creators/").json()["data"][0]
+    assert "email" not in pub and "phone" not in pub
+
+    # SMS-only user (no email) cannot clear phone via profile patch
+    sms_user = User.objects.create_user(phone="+919876500111", role=Role.CREATOR)
+    Creator.objects.create(user=sms_user, display_name="SMS Creator", slug="sms-creator-test")
+    from apps.identity.services import issue_tokens
+
+    sms_client = APIClient()
+    sms_client.credentials(HTTP_AUTHORIZATION=f"Bearer {issue_tokens(sms_user).access}")
+    clear_resp = sms_client.patch("/v1/creators/me/", {"phone": ""}, format="json")
+    assert clear_resp.status_code == 422 and clear_resp.json()["error"]["code"] == "INVALID_PHONE"
 
 
 def test_admin_direct_password_reset_api_and_ops_view(creator: APIClient) -> None:

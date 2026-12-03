@@ -25,6 +25,8 @@ class BrandBriefSerializer(serializers.ModelSerializer):
 
 class BrandOutput(serializers.ModelSerializer):
     userId = serializers.UUIDField(source="owner_id", read_only=True)  # noqa: N815
+    email = serializers.SerializerMethodField()
+    phone = serializers.SerializerMethodField()
     legalName = serializers.CharField(source="legal_name")  # noqa: N815
     stateCode = serializers.CharField(source="state_code")  # noqa: N815
     billingAddress = serializers.SerializerMethodField()  # noqa: N815
@@ -50,6 +52,8 @@ class BrandOutput(serializers.ModelSerializer):
         fields = (
             "id",
             "userId",
+            "email",
+            "phone",
             "name",
             "website",
             "industry",
@@ -90,9 +94,16 @@ class BrandOutput(serializers.ModelSerializer):
             return obj.billing_address.get("email") or getattr(obj.owner, "email", "") or ""
         return getattr(obj.owner, "email", "") or ""
 
+    def get_email(self, obj: Brand) -> str | None:
+        return obj.owner.email if obj.owner else None
+
+    def get_phone(self, obj: Brand) -> str | None:
+        return obj.owner.phone if obj.owner else None
+
 
 class BrandInput(StrictSerializer):
     name = serializers.CharField(max_length=120, required=False)
+    phone = serializers.CharField(max_length=20, required=False, allow_blank=True, allow_null=True)
     website = serializers.CharField(max_length=300, required=False, allow_blank=True, allow_null=True)
     industry = serializers.CharField(max_length=80, required=False, allow_blank=True)
     category = serializers.CharField(max_length=80, required=False, allow_blank=True)
@@ -135,6 +146,13 @@ class BrandInput(StrictSerializer):
         if val and not _CIN.match(val):
             raise serializers.ValidationError("Enter a valid 21-character CIN (e.g. U12345MH2020PTC123456).")
         return val
+
+    def validate_phone(self, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        from apps.identity.services import normalize_phone
+
+        return normalize_phone(value)
 
 
 class ListOutput(serializers.ModelSerializer):

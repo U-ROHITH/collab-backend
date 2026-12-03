@@ -48,13 +48,21 @@ class AuthInvalid(DomainError):
     message = "Incorrect email/phone or password. If you signed up with a code, sign in with a code and set a password."
 
 
+def normalize_phone(raw: str) -> str:
+    """Normalize an Indian 10-digit mobile number to E.164 (+91XXXXXXXXXX), raising INVALID_PHONE otherwise."""
+    digits = re.sub(r"[\s\-()]", "", (raw or "").strip())
+    if len(digits) == 11 and digits.startswith("0"):
+        digits = digits[1:]
+    m = _INDIAN_MOBILE.match(digits)
+    if not m:
+        raise DomainError("Enter a valid 10-digit Indian mobile number.", code="INVALID_PHONE")
+    return f"+91{m.group(1)}"
+
+
 def normalize_destination(channel: str, raw: str) -> str:
     raw = raw.strip()
     if channel == OtpChannel.SMS:
-        m = _INDIAN_MOBILE.match(re.sub(r"[\s\-()]", "", raw))
-        if not m:
-            raise DomainError("Enter a valid 10-digit Indian mobile number.", code="INVALID_PHONE")
-        return f"+91{m.group(1)}"
+        return normalize_phone(raw)
     return raw.lower()
 
 
@@ -383,9 +391,47 @@ def _set_password_everywhere(user: User, password: str, *, action: str) -> None:
     user.password = locked.password
 
 
+def update_user_phone(*, user: User, raw_phone: str | None) -> User:
+    """Validate, normalize, and update a user's mobile number, enforcing global uniqueness."""
+    cleaned = (raw_phone or "").strip()
+    if not cleaned:
+        if not user.email:
+            raise DomainError("Add an email address before removing your mobile number.", code="INVALID_PHONE")
+        norm_phone: str | None = None
+    else:
+        norm_phone = normalize_phone(cleaned)
+
+    if user.phone == norm_phone:
+        return user
+
+    if norm_phone and User.objects.filter(phone=norm_phone).exclude(pk=user.pk).exists():
+        raise Conflict("An account with this mobile number already exists.", code="USER_EXISTS")
+
+    try:
+        with transaction.atomic():
+            locked = User.objects.select_for_update().get(pk=user.pk)
+            if norm_phone and User.objects.filter(phone=norm_phone).exclude(pk=locked.pk).exists():
+                raise Conflict("An account with this mobile number already exists.", code="USER_EXISTS")
+            locked.phone = norm_phone
+            locked.save(update_fields=["phone", "updated_at"])
+            AuditLog.objects.create(
+                actor=locked,
+                action="user.phone_updated",
+                entity_type="user",
+                entity_id=str(locked.pk),
+                metadata={"hasPhone": bool(norm_phone)},
+            )
+    except IntegrityError:
+        raise Conflict("An account with this mobile number already exists.", code="USER_EXISTS") from None
+
+    user.phone = norm_phone
+    return user
+
+
 def register_with_password(
     *,
     email: str,
+    phone: str,
     password: str,
     role: str,
     full_name: str,
@@ -400,13 +446,17 @@ def register_with_password(
         raise DomainError("Invalid role.", code="INVALID_ROLE")
 
     norm_email = email.strip().lower()
+    norm_phone = normalize_phone(phone)
     if User.objects.filter(email__iexact=norm_email).exists():
         raise Conflict("An account with this email already exists.", code="USER_EXISTS")
+    if User.objects.filter(phone=norm_phone).exists():
+        raise Conflict("An account with this mobile number already exists.", code="USER_EXISTS")
 
     try:
         with transaction.atomic():
             user = User.objects.create_user(
                 email=norm_email,
+                phone=norm_phone,
                 password=password,
                 full_name=full_name.strip(),
                 role=role,
@@ -423,7 +473,9 @@ def register_with_password(
                 metadata={"role": role},
             )
     except IntegrityError:
-        raise Conflict("An account with this email already exists.", code="USER_EXISTS") from None
+        if User.objects.filter(email__iexact=norm_email).exists():
+            raise Conflict("An account with this email already exists.", code="USER_EXISTS") from None
+        raise Conflict("An account with this mobile number already exists.", code="USER_EXISTS") from None
 
     user = User.objects.select_related("brand", "creator", "kyc").get(pk=user.pk)
     return issue_tokens(user, method="password")

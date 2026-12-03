@@ -88,6 +88,7 @@ def update_creator_profile(*, creator: Creator, data: dict[str, Any]) -> Creator
     languages = data.pop("languages", _SENTINEL)
     platforms = data.pop("platforms", _SENTINEL)
     explicit_follower_count = data.pop("followerCount", _SENTINEL)
+    phone = data.pop("phone", _SENTINEL)
 
     social_links = dict(creator.social_media_links or {})
     if languages is not _SENTINEL:
@@ -141,9 +142,14 @@ def update_creator_profile(*, creator: Creator, data: dict[str, Any]) -> Creator
         update_fields.append("follower_count")
     update_fields.append("updated_at")
 
-    creator.save(update_fields=update_fields)
-    if "upi_id" in changes and creator.user_id:
-        _sync_creator_upi_to_kyc(creator)
+    with transaction.atomic():
+        if phone is not _SENTINEL and creator.user:
+            from apps.identity.services import update_user_phone
+
+            update_user_phone(user=creator.user, raw_phone=phone)
+        creator.save(update_fields=update_fields)
+        if "upi_id" in changes and creator.user_id:
+            _sync_creator_upi_to_kyc(creator)
     return creator
 
 

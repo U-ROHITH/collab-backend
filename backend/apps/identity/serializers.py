@@ -151,6 +151,7 @@ class SignupCompleteInput(StrictSerializer):
 
 class RegisterInput(StrictSerializer):
     email = serializers.EmailField(max_length=254)
+    phone = serializers.CharField(max_length=20)
     password = serializers.CharField(max_length=128, write_only=True, trim_whitespace=False)
     confirmPassword = serializers.CharField(max_length=128, write_only=True, trim_whitespace=False)  # noqa: N815
     role = serializers.ChoiceField(choices=[Role.BRAND, Role.CREATOR])
@@ -161,6 +162,11 @@ class RegisterInput(StrictSerializer):
     def validate_email(self, value: str) -> str:
         return value.strip().lower()
 
+    def validate_phone(self, value: str) -> str:
+        from apps.identity.services import normalize_phone
+
+        return normalize_phone(value)
+
     def validate_fullName(self, value: str) -> str:  # noqa: N802
         cleaned = value.strip()
         if not cleaned:
@@ -168,7 +174,11 @@ class RegisterInput(StrictSerializer):
         return cleaned
 
     def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
-        probe_user = User(email=attrs.get("email", ""), full_name=attrs.get("fullName", ""))
+        probe_user = User(
+            email=attrs.get("email", ""),
+            phone=attrs.get("phone"),
+            full_name=attrs.get("fullName", ""),
+        )
         check_new_password(attrs, probe_user, required=True)
         return attrs
 
