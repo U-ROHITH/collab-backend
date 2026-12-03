@@ -7,6 +7,7 @@ from uuid import UUID
 from django.db import transaction
 from django.utils import timezone
 from drf_spectacular.utils import extend_schema
+from rest_framework import status as http_status
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -29,6 +30,7 @@ from apps.identity.admin_account_serializers import (
     AdminReactivateAccountInput,
     AdminSessionOutput,
     AdminSessionsRevokeResult,
+    AdminSuperAdminDeleteInput,
     AdminSuspendAccountInput,
 )
 from apps.identity.models import (
@@ -41,7 +43,12 @@ from apps.identity.models import (
     UserStatus,
 )
 from apps.identity.permissions import RequireAdminRoles
-from apps.identity.services import _hash_code, admin_set_password, delete_or_anonymise_user
+from apps.identity.services import (
+    _hash_code,
+    admin_set_password,
+    delete_or_anonymise_user,
+    super_admin_delete_user,
+)
 from apps.notifications.services import notify
 
 logger = logging.getLogger(__name__)
@@ -416,6 +423,44 @@ class AdminDeleteAccountView(APIView):
     @extend_schema(responses={200: AdminDeleteAccountResult})
     def delete(self, request: Request, user_id: UUID) -> Response:
         return _handle_delete_or_anonymise(request, user_id)
+
+
+@extend_schema(tags=["Admin - Users"])
+class AdminSuperAdminUserDeleteView(APIView):
+    """Delete a user account (strictly super_admin, requires reason, blocks open obligations)."""
+
+    permission_classes = [RequireAdminRoles(AdminRole.SUPER_ADMIN)]
+    http_method_names = ["delete", "options", "head"]
+
+    @extend_schema(request=AdminSuperAdminDeleteInput, responses={204: None})
+    def delete(self, request: Request, user_id: UUID) -> Response:
+        raw_body = request.data
+        if hasattr(raw_body, "dict"):
+            payload: dict[str, Any] = raw_body.dict()
+        elif isinstance(raw_body, dict):
+            payload = dict(raw_body)
+        else:
+            payload = {}
+
+        if "reason" not in payload:
+            fallback_reason = request.query_params.get("reason")
+            if fallback_reason is None:
+                fallback_reason = request.headers.get("X-Reason")
+            if fallback_reason is not None:
+                payload["reason"] = fallback_reason
+
+        inp = AdminSuperAdminDeleteInput(data=payload)
+        inp.is_valid(raise_exception=True)
+
+        resolved_id = _resolve_user_id(user_id)
+        super_admin_delete_user(
+            raw_id=user_id,
+            resolved_user_id=resolved_id,
+            admin=request.user,
+            reason=inp.validated_data["reason"],
+            idempotency_key=(request.headers.get("Idempotency-Key") or "").strip(),
+        )
+        return Response(status=http_status.HTTP_204_NO_CONTENT)
 
 
 @extend_schema(tags=["Admin - Users"])

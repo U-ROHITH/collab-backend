@@ -58,7 +58,7 @@ urlpatterns = [
     ),
     path(
         "<uuid:user_id>/",
-        admin_account_views.AdminDeleteAccountView.as_view(),
+        admin_account_views.AdminSuperAdminUserDeleteView.as_view(),
         name="admin_user_delete_method",
     ),
     path(

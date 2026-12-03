@@ -20,7 +20,7 @@ from rest_framework.exceptions import ValidationError
 from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from apps.core.exceptions import Conflict, DomainError, Forbidden, TooManyRequests
+from apps.core.exceptions import Conflict, DomainError, Forbidden, NotFound, TooManyRequests
 from apps.identity import google, providers
 from apps.identity.models import AdminRole, AuditLog, OtpChallenge, OtpChannel, OtpPurpose, Role, User, UserStatus
 
@@ -753,6 +753,7 @@ def anonymise_user(
     admin: User | None = None,
     reason: str = "",
     note: str = "",
+    write_audit: bool = True,
 ) -> tuple[User, dict[str, str]]:
     """Deactivate and scrub all PII from a user account while preserving financial/order history."""
     from apps.brands.models import Brand, BrandList, CartItem
@@ -851,7 +852,9 @@ def anonymise_user(
             **({"reason": reason} if reason else {}),
             **({"note": note} if note else {}),
         }
-        audit = record_audit(admin=admin, action="account.anonymised", target=locked, detail=detail)
+        audit: dict[str, str] = {}
+        if write_audit:
+            audit = record_audit(admin=admin, action="account.anonymised", target=locked, detail=detail)
     return locked, audit
 
 
@@ -891,7 +894,7 @@ def delete_or_anonymise_user(
         raise
 
 
-def delete_user_completely(*, user: User) -> None:
+def delete_user_completely(*, user: User, write_audit: bool = True) -> None:
     """Erase an account and its personal data (Django admin action).
 
     Refused while the user has orders or payments: those are financial and tax (GST/TDS) records shared with the
@@ -900,6 +903,7 @@ def delete_user_completely(*, user: User) -> None:
     """
     from apps.brands.models import Brand, BrandList, CartItem
     from apps.campaigns.models import Bid, Campaign
+    from apps.core.public_cache import invalidate
     from apps.creators.models import Creator, CreatorPackage
     from apps.kyc.models import KycProfile
     from apps.messaging.models import Conversation
@@ -965,13 +969,142 @@ def delete_user_completely(*, user: User) -> None:
         from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
 
         tokens = OutstandingToken.objects.filter(user=user)
-        BlacklistedToken.objects.filter(token__in=tokens).delete()
-        tokens.delete()
+        if tokens.exists():
+            BlacklistedToken.objects.filter(token__in=tokens).delete()
+            tokens.delete()
         if user.email:
             OtpChallenge.objects.filter(destination__iexact=user.email).delete()
         if user.phone:
             OtpChallenge.objects.filter(destination=user.phone).delete()
-        AuditLog.objects.create(
-            actor=None, action="user.erased", entity_type="user", entity_id=str(user.pk), metadata={}
-        )
+        if creator is not None or brand is not None:
+            invalidate()
+        if write_audit:
+            AuditLog.objects.create(
+                actor=None, action="user.erased", entity_type="user", entity_id=str(user.pk), metadata={}
+            )
         user.delete()  # notifications, uploads and the rest cascade
+
+
+def super_admin_delete_user(
+    *,
+    raw_id: UUID,
+    resolved_user_id: UUID,
+    admin: User,
+    reason: str,
+    idempotency_key: str = "",
+) -> None:
+    """Super-admin user deletion with obligation guard, session revocation, and idempotent auditing."""
+    from apps.brands.models import Brand
+    from apps.creators.models import Creator
+    from apps.money.models import WithdrawalRequest
+    from apps.orders.models import Order, OrderStatus
+
+    open_order_statuses = (
+        OrderStatus.AWAITING_PAYMENT,
+        OrderStatus.FUNDED,
+        OrderStatus.DRAFT_SUBMITTED,
+        OrderStatus.REVISION_REQUESTED,
+        OrderStatus.APPROVED,
+        OrderStatus.REFUND_PENDING,
+        OrderStatus.DISPUTED,
+    )
+    pending_payout_statuses = ("pending", "processing")
+
+    def _already_deleted() -> bool:
+        if AuditLog.objects.filter(
+            entity_type="user",
+            entity_id=str(resolved_user_id),
+            action="account.deleted",
+        ).exists():
+            return True
+        return (
+            AuditLog.objects.filter(action="account.deleted")
+            .filter(
+                Q(entity_id=str(raw_id))
+                | Q(metadata__targetId=str(raw_id))
+                | Q(metadata__creatorId=str(raw_id))
+                | Q(metadata__brandId=str(raw_id))
+            )
+            .exists()
+        )
+
+    with transaction.atomic():
+        locked = User.objects.select_for_update().filter(pk=resolved_user_id).first()
+        if locked is None:
+            if _already_deleted():
+                return
+            raise NotFound("User not found.")
+
+        if locked.status == UserStatus.DEACTIVATED and _already_deleted():
+            return
+
+        if locked.is_superuser:
+            raise Forbidden("Administrator accounts cannot be deleted here.", code="ADMIN_ACCOUNT_PROTECTED")
+        if locked.pk == admin.pk:
+            raise Conflict("You cannot delete your own account.", code="SELF_DELETE_FORBIDDEN")
+
+        creator = Creator.objects.filter(user=locked).only("id").first()
+        brand = Brand.objects.filter(owner=locked).only("id").first()
+
+        if creator is not None:
+            open_order = (
+                Order.objects.filter(creator=creator, status__in=open_order_statuses)
+                .only("id", "status")
+                .first()
+            )
+            if open_order is not None:
+                raise Conflict(
+                    f"Cannot delete user with open order {open_order.id} ({open_order.status}).",
+                    code="OPEN_OBLIGATIONS_EXIST",
+                )
+            pending_payout = (
+                WithdrawalRequest.objects.filter(creator=creator, status__in=pending_payout_statuses)
+                .only("id", "status")
+                .first()
+            )
+            if pending_payout is not None:
+                raise Conflict(
+                    f"Cannot delete user with pending payout {pending_payout.id} ({pending_payout.status}).",
+                    code="OPEN_OBLIGATIONS_EXIST",
+                )
+
+        if brand is not None:
+            open_order = (
+                Order.objects.filter(brand=brand, status__in=open_order_statuses)
+                .only("id", "status")
+                .first()
+            )
+            if open_order is not None:
+                raise Conflict(
+                    f"Cannot delete user with open order {open_order.id} ({open_order.status}).",
+                    code="OPEN_OBLIGATIONS_EXIST",
+                )
+
+        try:
+            delete_user_completely(user=locked, write_audit=False)
+        except Conflict as exc:
+            if exc.code != "USER_HAS_FINANCIAL_RECORDS":
+                raise
+            anonymise_user(user=locked, admin=admin, reason=reason, write_audit=False)
+
+        detail: dict[str, Any] = {
+            "userId": str(resolved_user_id),
+            "reason": reason,
+            "deletedAt": timezone.now().isoformat(),
+        }
+        if creator is not None:
+            detail["creatorId"] = str(creator.pk)
+        if brand is not None:
+            detail["brandId"] = str(brand.pk)
+        if str(raw_id) != str(resolved_user_id):
+            detail["targetId"] = str(raw_id)
+        if idempotency_key:
+            detail["idempotencyKey"] = idempotency_key
+
+        record_audit(
+            admin=admin,
+            action="account.deleted",
+            entity_type="user",
+            entity_id=str(resolved_user_id),
+            detail=detail,
+        )

@@ -876,7 +876,7 @@ def test_admin_delete_and_anonymise_account_for_support_tickets(
         topic=TicketTopic.ACCOUNT,
         subject="Please delete my account",
     )
-    del_resp = admin_client.delete(f"/v1/admin/users/{fresh_creator.user.id}/")
+    del_resp = admin_client.post(f"/v1/admin/users/{fresh_creator.user.id}/delete/")
     assert del_resp.status_code == 200, del_resp.json()
     assert del_resp.json()["data"]["outcome"] == "deleted"
     assert not User.objects.filter(pk=fresh_creator.user.id).exists()

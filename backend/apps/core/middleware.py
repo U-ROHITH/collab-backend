@@ -1,4 +1,5 @@
 import re
+import time
 import uuid
 from collections.abc import Callable
 
@@ -6,6 +7,20 @@ from django.http import HttpRequest, HttpResponse
 from django.urls import is_valid_path
 
 _VALID_REQUEST_ID = re.compile(r"^[A-Za-z0-9\-]{8,64}$")
+
+
+class ServerTimingMiddleware:
+    """Measure server-side request processing duration and expose it via X-Server-Time-Ms."""
+
+    def __init__(self, get_response: Callable[[HttpRequest], HttpResponse]) -> None:
+        self.get_response = get_response
+
+    def __call__(self, request: HttpRequest) -> HttpResponse:
+        started_at = time.perf_counter()
+        response = self.get_response(request)
+        elapsed_ms = (time.perf_counter() - started_at) * 1000.0
+        response["X-Server-Time-Ms"] = f"{elapsed_ms:.3f}"
+        return response
 
 
 class RequestIdMiddleware:

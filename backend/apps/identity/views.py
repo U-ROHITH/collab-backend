@@ -5,13 +5,15 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from rest_framework_simplejwt.exceptions import TokenError
+from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
+from rest_framework_simplejwt.serializers import TokenRefreshSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenRefreshView
 
 from apps.core.exceptions import DomainError
 from apps.identity import services
 from apps.identity.admin_auth_views import AdminLoginView, AdminLogoutView, AdminMfaVerifyView
+from apps.identity.models import User, UserStatus
 
 __all__ = ["AdminLoginView", "AdminLogoutView", "AdminMfaVerifyView"]
 from apps.identity.serializers import (
@@ -182,9 +184,24 @@ class PasswordResetView(APIView):
         )
 
 
+class _ActiveUserTokenRefreshSerializer(TokenRefreshSerializer):
+    """Reject deleted, deactivated, or suspended accounts cleanly instead of leaking User.DoesNotExist."""
+
+    def validate(self, attrs: dict) -> dict:
+        try:
+            refresh = self.token_class(attrs["refresh"])
+            user = User.objects.filter(pk=refresh.get("sub")).only("id", "status").first()
+            if user is None or user.status in (UserStatus.DEACTIVATED, UserStatus.SUSPENDED):
+                raise InvalidToken("This account is no longer active.")
+            return super().validate(attrs)
+        except User.DoesNotExist:
+            raise InvalidToken("This account is no longer active.") from None
+
+
 class TokenRefreshEnvelopeView(TokenRefreshView):
     """POST {refresh} -> {access, refresh}. Refresh tokens rotate; the old one is blacklisted."""
 
+    serializer_class = _ActiveUserTokenRefreshSerializer
     authentication_classes: list = []
     throttle_scope = "otp_verify"
 
