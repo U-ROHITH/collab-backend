@@ -48,17 +48,24 @@ logger = logging.getLogger(__name__)
 
 
 def _resolve_user_id(user_id: UUID) -> UUID:
-    """Resolve user_id from either a direct User ID, a Creator ID, or a Brand ID."""
+    """Resolve user_id from a User ID, Creator ID, Brand ID, or VerificationRequest ID."""
     if User.objects.filter(pk=user_id).exists():
         return user_id
     from apps.creators.models import Creator
+
     creator_user_id = Creator.objects.filter(pk=user_id).values_list("user_id", flat=True).first()
     if creator_user_id:
         return creator_user_id
     from apps.brands.models import Brand
+
     brand_user_id = Brand.objects.filter(pk=user_id).values_list("owner_id", flat=True).first()
     if brand_user_id:
         return brand_user_id
+    from apps.kyc.models import VerificationRequest
+
+    vr_user_id = VerificationRequest.objects.filter(pk=user_id).values_list("user_id", flat=True).first()
+    if vr_user_id:
+        return vr_user_id
     return user_id
 
 
@@ -431,48 +438,55 @@ class AdminKycRemindView(APIView):
     @extend_schema(request=AdminKycRemindInput, responses={200: AdminKycRemindResult})
     def post(self, request: Request, user_id: UUID) -> Response:
         from apps.kyc.services import send_verification_outbound
+        from apps.notifications.views import NotificationOutput
 
         resolved_id = _resolve_user_id(user_id)
-        user = User.objects.filter(pk=resolved_id).first()
-        if user is None:
-            raise NotFound("User not found.")
-
         inp = AdminKycRemindInput(data=request.data or {})
         inp.is_valid(raise_exception=True)
         raw_message = inp.validated_data.get("message", "").strip()
         reason = inp.validated_data.get("reason", "").strip()
+        note = inp.validated_data.get("note", "").strip()
         final_message = (
             raw_message
             or reason
             or "Please complete your KYC verification to keep your account up to date."
         )
 
-        detail: dict[str, Any] = {"message": final_message}
-        if reason:
-            detail["reason"] = reason
-        audit = record_audit(
-            admin=request.user,
-            action="verification.remind",
-            target=user,
-            detail=detail,
-        )
-
         title = "KYC Verification Reminder"
         notify_data: dict[str, Any] = {"message": final_message}
         if reason:
             notify_data["reason"] = reason
-        notify(
-            user_id=user.id,
-            type="kyc_reminder",
-            title=title,
-            body=final_message,
-            data=notify_data,
-        )
+
+        with transaction.atomic():
+            user = User.objects.filter(pk=resolved_id).first()
+            if user is None:
+                raise NotFound("User not found.")
+
+            detail: dict[str, Any] = {"message": final_message}
+            if reason:
+                detail["reason"] = reason
+            if note:
+                detail["note"] = note
+            audit = record_audit(
+                admin=request.user,
+                action="verification.remind",
+                target=user,
+                detail=detail,
+            )
+            notif = notify(
+                user_id=user.id,
+                type="kyc_reminder",
+                title=title,
+                body=final_message,
+                data=notify_data,
+            )
+
         send_verification_outbound(user, title, final_message)
         return Response(
             {
                 "user": AdminAccountUserOutput(user).data,
                 "message": final_message,
+                "notification": NotificationOutput(notif).data,
                 "audit": audit,
             }
         )

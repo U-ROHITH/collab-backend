@@ -849,12 +849,16 @@ def test_admin_kyc_remind_and_direct_approve_endpoints_and_kyc_status_exposure(
     )
     assert r_ok.status_code == 200, r_ok.json()
     assert r_ok.json()["data"]["audit"]["id"]
+    assert r_ok.json()["data"]["notification"]["type"] == "kyc_reminder"
     notif_rem = Notification.objects.filter(user=brand_c.user, type="kyc_reminder").first()
     assert notif_rem is not None and notif_rem.body == "Please upload PAN and bank details"
+    brand_notifs = brand_c.get("/v1/notifications/").json()["data"]
+    assert any(n["type"] == "kyc_reminder" and n["body"] == "Please upload PAN and bank details" for n in brand_notifs)
+    assert any(n["type"] == "kyc_reminder" for n in brand_c.get("/v1/notifications/?unread=true").json()["data"])
     assert len(mail.outbox) == 1 and mail.outbox[0].to == ["brand_remind@linkloom.test"]
     assert AuditLog.objects.filter(entity_id=str(brand_c.user.id), action="verification.remind").exists()
 
-    # trust_safety or super_admin works on creator /accounts/ alias too + dispatches SMS
+    # trust_safety or super_admin works on creator /accounts/ alias, GET /v1/notifications/, and SMS
     r_cr = sa_client.post(
         f"/v1/admin/users/accounts/{creator_c.user.id}/kyc/remind/",
         {"message": "Creator KYC nudge", "reason": "Reminder"},
@@ -862,6 +866,8 @@ def test_admin_kyc_remind_and_direct_approve_endpoints_and_kyc_status_exposure(
     )
     assert r_cr.status_code == 200
     assert len(sms_sent) == 1 and sms_sent[0][0] == creator_c.user.phone
+    creator_notifs = creator_c.get("/v1/notifications/?unreadOnly=true").json()["data"]
+    assert any(n["type"] == "kyc_reminder" and n["body"] == "Creator KYC nudge" for n in creator_notifs)
 
     # 3. POST /v1/admin/users/<user_id>/kyc/approve/ is super_admin-only and verifies without documents
     assert (

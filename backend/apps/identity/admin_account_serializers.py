@@ -48,6 +48,7 @@ class AdminDeleteAccountInput(StrictSerializer):
 class AdminKycRemindInput(StrictSerializer):
     message = serializers.CharField(required=False, allow_blank=True, max_length=1000, default="")
     reason = serializers.CharField(required=False, allow_blank=True, max_length=500, default="")
+    note = serializers.CharField(required=False, allow_blank=True, max_length=1000, default="")
 
 
 class AdminKycDirectApproveInput(StrictSerializer):
@@ -58,6 +59,7 @@ class AdminKycDirectApproveInput(StrictSerializer):
 class AdminKycRemindResult(serializers.Serializer):
     user = serializers.DictField()
     message = serializers.CharField()
+    notification = serializers.DictField(required=False)
     audit = AdminAuditOutput()
 
 

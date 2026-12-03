@@ -30,14 +30,25 @@ def status_of(user: User | None) -> str:
     return KycStatus.REJECTED if kyc.status == KycStatus.ACTION_NEEDED else kyc.status
 
 
-def is_kyc_enforced() -> bool:
-    """True when either KYC_ENFORCED or REQUIRE_KYC is enabled."""
-    return bool(getattr(settings, "KYC_ENFORCED", False) or getattr(settings, "REQUIRE_KYC", False))
+def is_kyc_enforced(user: User | None = None, *, role: str | None = None) -> bool:
+    """Check whether KYC is enforced for `user`/`role`. Global KYC_ENFORCED (or REQUIRE_KYC) overrides when set."""
+    global_override = getattr(settings, "KYC_ENFORCED", None)
+    if global_override is not None:
+        return bool(global_override)
+    legacy_override = getattr(settings, "REQUIRE_KYC", None)
+    if legacy_override is not None:
+        return bool(legacy_override)
+    effective_role = role or (getattr(user, "role", None) if user is not None else None)
+    if effective_role == "brand":
+        return bool(getattr(settings, "BRAND_KYC_ENFORCED", False))
+    if effective_role == "creator":
+        return bool(getattr(settings, "CREATOR_KYC_ENFORCED", True))
+    return bool(getattr(settings, "CREATOR_KYC_ENFORCED", True) or getattr(settings, "BRAND_KYC_ENFORCED", False))
 
 
 def require_verified(user: User) -> None:
-    """Gate for marketplace actions. Raises 403 KYC_REQUIRED unless verified when KYC enforcement is enabled."""
-    if is_kyc_enforced() and status_of(user) != KycStatus.VERIFIED:
+    """Gate for marketplace actions. Raises 403 KYC_REQUIRED unless verified when KYC is enforced for this user."""
+    if is_kyc_enforced(user) and status_of(user) != KycStatus.VERIFIED:
         raise KycRequired()
 
 
@@ -47,12 +58,12 @@ class CounterpartyKycPending(DomainError):
 
 
 def require_order_parties_verified(*, actor: User, brand_owner: User | None, creator_user: User | None) -> None:
-    """When KYC enforcement is enabled, every order needs both parties verified."""
-    if not is_kyc_enforced():
-        return
+    """Enforce KYC for whichever party role currently requires verification."""
     parties = [("brand", brand_owner), ("creator", creator_user)]
     ordered = sorted(parties, key=lambda item: 0 if (item[1] is not None and item[1].pk == actor.pk) else 1)
     for role, party in ordered:
+        if not is_kyc_enforced(party, role=role):
+            continue
         if party is None or status_of(party) != KycStatus.VERIFIED:
             if party is not None and party.pk == actor.pk:
                 raise KycRequired()

@@ -7,6 +7,7 @@ from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.core.exceptions import Forbidden
 from apps.core.pagination import EnvelopeCursorPagination
 from apps.identity.permissions import IsApprovedCreator, IsBrand, IsCreator
 from apps.kyc.services import require_verified as require_kyc
@@ -24,12 +25,14 @@ from apps.pitches.serializers import (
 class BrandPitchCreateView(APIView):
     """POST /v1/brands/{brand_id}/pitches/ — creator pitches a brand."""
 
-    permission_classes = [IsApprovedCreator]
+    permission_classes = [IsCreator]
     throttle_scope = "writes"
 
     @extend_schema(request=PitchCreateInput, responses={201: PitchOutput})
     def post(self, request: Request, brand_id: UUID) -> Response:
         require_kyc(request.user)
+        if not IsApprovedCreator().has_permission(request, self):
+            raise Forbidden(IsApprovedCreator.message)
         data = PitchCreateInput(data=request.data)
         data.is_valid(raise_exception=True)
         v = data.validated_data

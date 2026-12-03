@@ -28,7 +28,8 @@ class NotificationListView(ListAPIView):
 
     def get_queryset(self):  # type: ignore[no-untyped-def]
         qs = Notification.objects.filter(user=self.request.user)
-        if self.request.query_params.get("unread") == "true":
+        unread = self.request.query_params.get("unread") or self.request.query_params.get("unreadOnly")
+        if unread in ("true", "1"):
             qs = qs.filter(read_at__isnull=True)
         return qs
 
