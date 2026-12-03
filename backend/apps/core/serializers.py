@@ -7,14 +7,30 @@ from typing import Any
 from rest_framework import serializers
 
 UTR_RE = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
+UTR_12_DIGITS_RE = re.compile(r"^\d{12}$")
 
 
 def normalize_utr(value: Any) -> str:
-    """Normalize and validate a UTR / bank transaction reference."""
+    """Normalize and validate an admin UTR / bank transaction reference."""
     cleaned = str(value or "").strip().upper()
     if not UTR_RE.fullmatch(cleaned):
         raise serializers.ValidationError("Enter a valid UTR (6-64 alphanumeric characters, '-' or '_').")
     return cleaned
+
+
+def normalize_12_digit_utr(value: Any) -> str:
+    """Normalize and strictly validate a 12-digit UPI UTR."""
+    cleaned = str(value or "").strip()
+    if not UTR_12_DIGITS_RE.fullmatch(cleaned):
+        raise serializers.ValidationError("Enter a valid 12-digit UTR number.")
+    return cleaned
+
+
+def format_inr_amount(paise: int) -> str:
+    """Format paise cleanly in whole rupees or 2 decimal places (without ₹ symbol)."""
+    if paise % 100 == 0:
+        return str(paise // 100)
+    return f"{paise / 100:.2f}"
 
 
 class StrictMixin:

@@ -2,6 +2,7 @@ from django.urls import path
 
 from apps.money.admin_finance_views import (
     AdminFinanceSummaryView,
+    AdminPayoutBrandConfirmedView,
     AdminPayoutExportView,
     AdminPayoutListView,
     AdminPayoutMarkSentView,
@@ -15,6 +16,11 @@ urlpatterns = [
     path("summary/", AdminFinanceSummaryView.as_view(), name="admin_finance_summary"),
     path("payouts/", AdminPayoutListView.as_view(), name="admin_payouts_list"),
     path("payouts/export/", AdminPayoutExportView.as_view(), name="admin_payouts_export"),
+    path(
+        "payouts/<uuid:id>/brand-confirmed/",
+        AdminPayoutBrandConfirmedView.as_view(),
+        name="admin_payout_brand_confirmed",
+    ),
     path("payouts/<uuid:id>/mark-sent/", AdminPayoutMarkSentView.as_view(), name="admin_payout_mark_sent"),
     path("payouts/<uuid:id>/complete/", AdminPayoutMarkSentView.as_view(), name="admin_payout_complete"),
     # Orders & Escrow Overrides
@@ -25,6 +31,11 @@ urlpatterns = [
         "orders/<uuid:id>/mark-paid/",
         order_admin_views.AdminOrderMarkPaidView.as_view(),
         name="admin_order_mark_paid",
+    ),
+    path(
+        "orders/<uuid:id>/payment-claim/reject/",
+        order_admin_views.AdminOrderRejectPaymentClaimView.as_view(),
+        name="admin_order_payment_claim_reject",
     ),
     path(
         "orders/<uuid:id>/force-release/",

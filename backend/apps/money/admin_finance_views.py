@@ -15,10 +15,12 @@ from rest_framework.views import APIView
 
 from apps.core.audit import record_audit
 from apps.core.exceptions import Conflict, NotFound
+from apps.core.serializers import format_inr_amount
 from apps.identity.models import AdminRole
 from apps.identity.permissions import RequireAdminRoles
 from apps.money.admin_serializers import (
     AdminFinanceSummaryOutput,
+    AdminPayoutBrandConfirmedInput,
     AdminPayoutMarkSentInput,
     AdminPayoutMarkSentResult,
     AdminPayoutOutput,
@@ -31,7 +33,7 @@ from apps.orders.admin_views import ESCROW_HELD_STATUSES
 from apps.orders.models import Order, OrderStatus
 from apps.orders.services import system_event
 
-RELEASED_PAYOUT_STATUSES = ("released", "completed")
+PAID_PAYOUT_STATUSES = ("paid", "released", "completed")
 
 
 @extend_schema(tags=["Admin - Finance"])
@@ -87,7 +89,7 @@ class AdminFinanceSummaryView(APIView):
 
         # Payouts processed in period
         payouts_completed = WithdrawalRequest.objects.filter(
-            status__in=RELEASED_PAYOUT_STATUSES, processed_at__gte=start_date
+            status__in=PAID_PAYOUT_STATUSES, processed_at__gte=start_date
         )
         payouts_processed = payouts_completed.aggregate(s=Sum("amount_paise"))["s"] or 0
 
@@ -111,7 +113,7 @@ class AdminFinanceSummaryView(APIView):
 
             m_payouts = (
                 WithdrawalRequest.objects.filter(
-                    status__in=RELEASED_PAYOUT_STATUSES, processed_at__gte=m_start, processed_at__lt=m_end
+                    status__in=PAID_PAYOUT_STATUSES, processed_at__gte=m_start, processed_at__lt=m_end
                 )
                 .aggregate(s=Sum("amount_paise"))["s"]
                 or 0
@@ -140,7 +142,7 @@ class AdminFinanceSummaryView(APIView):
 
 
 STATUS_MAP = {
-    "paid": "released",
+    "paid": "paid",
     "released": "released",
     "completed": "completed",
     "scheduled": "pending",
@@ -156,7 +158,7 @@ def _apply_status_filter(qs, st: str | None):  # type: ignore[no-untyped-def]
         return qs
     lowered = st.lower()
     if lowered in ("paid", "released", "completed"):
-        return qs.filter(status__in=RELEASED_PAYOUT_STATUSES)
+        return qs.filter(status__in=PAID_PAYOUT_STATUSES)
     return qs.filter(status=STATUS_MAP.get(lowered, st))
 
 
@@ -178,7 +180,9 @@ class AdminPayoutListView(APIView):
         responses={200: AdminPayoutOutput(many=True)},
     )
     def get(self, request: Request) -> Response:
-        qs = WithdrawalRequest.objects.select_related("creator", "creator__user", "creator__user__kyc").all()
+        qs = WithdrawalRequest.objects.select_related(
+            "creator", "creator__user", "creator__user__kyc", "order", "order__brand", "order__brand__owner"
+        ).all()
         qs = _apply_status_filter(qs, request.query_params.get("status"))
 
         c_id = request.query_params.get("creatorId")
@@ -262,8 +266,68 @@ class AdminPayoutExportView(APIView):
 
 
 @extend_schema(tags=["Admin - Finance"])
+class AdminPayoutBrandConfirmedView(APIView):
+    """Record that the admin team confirmed satisfaction with the brand before paying creator."""
+
+    permission_classes = [RequireAdminRoles(AdminRole.FINANCE, AdminRole.SUPER_ADMIN)]
+
+    @extend_schema(request=AdminPayoutBrandConfirmedInput, responses={200: AdminPayoutMarkSentResult})
+    def post(self, request: Request, id: UUID) -> Response:
+        inp = AdminPayoutBrandConfirmedInput(data=request.data or {})
+        inp.is_valid(raise_exception=True)
+        note = (inp.validated_data.get("note") or "").strip()
+
+        with transaction.atomic():
+            withdrawal = (
+                WithdrawalRequest.objects.select_for_update(of=("self",))
+                .select_related(
+                    "creator", "creator__user", "creator__user__kyc", "order", "order__brand", "order__brand__owner"
+                )
+                .filter(pk=id)
+                .first()
+            )
+            if withdrawal is None:
+                raise NotFound("Payout not found.")
+            if withdrawal.status == "rejected":
+                raise Conflict("Rejected payout cannot be confirmed.", code="INVALID_STATUS")
+
+            now = timezone.now()
+            details = dict(withdrawal.payout_details or {})
+            details["brandConfirmedBy"] = str(request.user.id)
+            details["brandConfirmedAt"] = now.isoformat()
+            if note:
+                details["brandConfirmedNote"] = note
+
+            withdrawal.brand_confirmed = True
+            withdrawal.brand_confirmed_at = now
+            withdrawal.brand_confirmed_note = note
+            withdrawal.payout_details = details
+            withdrawal.save(
+                update_fields=[
+                    "brand_confirmed",
+                    "brand_confirmed_at",
+                    "brand_confirmed_note",
+                    "payout_details",
+                    "updated_at",
+                ]
+            )
+
+            audit = record_audit(
+                admin=request.user,
+                action="payout.brand_confirmed",
+                target=withdrawal,
+                detail={
+                    "creatorId": str(withdrawal.creator_id),
+                    "amountPaise": withdrawal.amount_paise,
+                    **({"note": note} if note else {}),
+                },
+            )
+            return Response({"payout": AdminPayoutOutput(withdrawal).data, "audit": audit})
+
+
+@extend_schema(tags=["Admin - Finance"])
 class AdminPayoutMarkSentView(APIView):
-    """Mark a pending or processing withdrawal/payout as released/sent."""
+    """Mark a pending or processing withdrawal/payout as paid/sent and release the linked order."""
 
     permission_classes = [RequireAdminRoles(AdminRole.FINANCE, AdminRole.SUPER_ADMIN)]
 
@@ -276,45 +340,54 @@ class AdminPayoutMarkSentView(APIView):
         if "utr" in raw_data and not (v.get("utr") or "").strip():
             raise ValidationError({"utr": ["UTR cannot be blank."]})
         reference = (v.get("utr") or v.get("reference") or "").strip()
+        sent_at_input = v.get("sentAt")
         note = (v.get("note") or "").strip()
 
         with transaction.atomic():
             withdrawal = (
                 WithdrawalRequest.objects.select_for_update(of=("self",))
-                .select_related("creator", "creator__user", "creator__user__kyc")
+                .select_related(
+                    "creator", "creator__user", "creator__user__kyc", "order", "order__brand", "order__brand__owner"
+                )
                 .filter(pk=id)
                 .first()
             )
             if withdrawal is None:
                 raise NotFound("Payout not found.")
-            if withdrawal.status in RELEASED_PAYOUT_STATUSES:
+            if withdrawal.status in PAID_PAYOUT_STATUSES:
                 raise Conflict("Payout has already been marked as sent.", code="ALREADY_COMPLETED")
             if withdrawal.status == "rejected":
                 raise Conflict("Rejected payout cannot be marked as sent.", code="INVALID_STATUS")
 
-            now = timezone.now()
+            sent_at = sent_at_input or timezone.now()
             details = dict(withdrawal.payout_details or {})
             details["markedSentBy"] = str(request.user.id)
+            details["sentAt"] = sent_at.isoformat()
             if reference:
                 details["utr"] = reference
                 details["reference"] = reference
             if note:
                 details["note"] = note
 
-            withdrawal.status = "released"
-            withdrawal.processed_at = now
+            withdrawal.status = "paid"
+            withdrawal.processed_at = sent_at
             withdrawal.payout_details = details
             withdrawal.save(update_fields=["status", "processed_at", "payout_details", "updated_at"])
 
+            linked_order = withdrawal.order
             order_id_raw = details.get("orderId")
-            if order_id_raw:
+            if linked_order is None and order_id_raw:
                 try:
                     linked_order = Order.objects.filter(pk=UUID(str(order_id_raw))).first()
                 except (ValueError, TypeError):
                     linked_order = None
-                if linked_order and linked_order.status == OrderStatus.APPROVED:
-                    reason = f"Payout released ({reference})" if reference else "Payout released by admin"
-                    system_event(order_id=linked_order.id, event="complete", reason=reason)
+            if linked_order and linked_order.status == OrderStatus.APPROVED:
+                reason = f"Payout sent ({reference})" if reference else "Payout sent by admin"
+                linked_order = system_event(order_id=linked_order.id, event="complete", reason=reason)
+                if sent_at_input is not None:
+                    linked_order.released_at = sent_at_input
+                    linked_order.completed_at = sent_at_input
+                    linked_order.save(update_fields=["released_at", "completed_at", "updated_at"])
 
             audit = record_audit(
                 admin=request.user,
@@ -323,20 +396,24 @@ class AdminPayoutMarkSentView(APIView):
                 detail={
                     "creatorId": str(withdrawal.creator_id),
                     "amountPaise": withdrawal.amount_paise,
+                    "sentAt": sent_at.isoformat(),
+                    **({"orderId": str(linked_order.id)} if linked_order else {}),
                     **({"utr": reference, "reference": reference} if reference else {}),
                     **({"note": note} if note else {}),
                 },
             )
 
+            rupees_str = format_inr_amount(withdrawal.amount_paise)
             if withdrawal.creator and withdrawal.creator.user_id:
                 notify(
                     user_id=withdrawal.creator.user_id,
                     type="payout_sent",
-                    title="Payout Sent",
-                    body=f"Your payout of ₹{withdrawal.amount_paise // 100} has been sent.",
+                    title=f"₹{rupees_str} sent to your UPI ID",
+                    body=f"Your payout of ₹{rupees_str} has been sent.",
                     data={
                         "withdrawalId": str(withdrawal.id),
                         "amountPaise": withdrawal.amount_paise,
+                        "sentAt": sent_at.isoformat(),
                         **({"utr": reference, "reference": reference} if reference else {}),
                     },
                 )

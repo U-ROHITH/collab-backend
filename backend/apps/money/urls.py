@@ -10,4 +10,5 @@ urlpatterns = [
     path("payouts/", views.CreatorPayoutOverviewView.as_view(), name="creator-payouts"),
     path("creators/me/payouts/", views.CreatorPayoutListView.as_view(), name="creator-payouts-list"),
     path("creators/me/withdrawals/", views.WithdrawalRequestView.as_view(), name="creator-withdrawals"),
+    path("brands/me/payments/", views.BrandPaymentsHistoryView.as_view(), name="brand-payments-history"),
 ]

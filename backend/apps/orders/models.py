@@ -18,6 +18,14 @@ class OrderStatus(models.TextChoices):
     DISPUTED = "disputed"
 
 
+class PaymentStatus(models.TextChoices):
+    UNPAID = "unpaid", "Unpaid"
+    SUBMITTED = "submitted", "Submitted"
+    PAID = "paid", "Paid"
+    RELEASED = "released", "Released"
+    REFUNDED = "refunded", "Refunded"
+
+
 class SourceType(models.TextChoices):
     BID = "bid"
     OFFER = "offer"
@@ -59,6 +67,16 @@ class Order(BaseModel):
     cancelled_at = models.DateTimeField(null=True, blank=True)
     released_at = models.DateTimeField(null=True, blank=True)
     refunded_at = models.DateTimeField(null=True, blank=True)
+    payment_status = models.CharField(
+        max_length=16, choices=PaymentStatus.choices, default=PaymentStatus.UNPAID
+    )
+    payment_utr = models.CharField(max_length=64, blank=True, default="")
+    payment_claimed_amount_paise = models.BigIntegerField(null=True, blank=True)
+    payment_claimed_at = models.DateTimeField(null=True, blank=True)
+    payment_claim_rejected_reason = models.TextField(max_length=500, blank=True, default="")
+    refund_utr = models.CharField(max_length=64, blank=True, default="")
+    refund_amount_paise = models.BigIntegerField(null=True, blank=True)
+    refund_note = models.TextField(max_length=1000, blank=True, default="")
     status_before_dispute = models.CharField(max_length=24, blank=True, default="")
     forced_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+"
@@ -68,7 +86,15 @@ class Order(BaseModel):
         ordering = ("-created_at",)
         constraints = [
             models.UniqueConstraint(fields=["source_type", "source_id"], name="uniq_order_per_source"),
+            models.UniqueConstraint(
+                fields=["payment_utr"],
+                condition=~Q(payment_utr=""),
+                name="uniq_order_payment_utr_nonempty",
+            ),
             models.CheckConstraint(condition=Q(status__in=OrderStatus.values), name="order_status_valid"),
+            models.CheckConstraint(
+                condition=Q(payment_status__in=PaymentStatus.values), name="order_payment_status_valid"
+            ),
             models.CheckConstraint(condition=Q(subtotal_paise__gt=0), name="order_subtotal_positive"),
             models.CheckConstraint(condition=Q(creator_payout_paise__gt=0), name="order_payout_positive"),
             models.CheckConstraint(

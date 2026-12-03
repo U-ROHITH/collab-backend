@@ -212,7 +212,8 @@ def test_refund_escrow_super_admin_only_and_idempotency(creator: APIClient, bran
     )
     assert ref_resp.status_code == 200
     res_data = ref_resp.json()["data"]
-    assert res_data["order"]["status"] == "refunded"
+    assert res_data["order"]["status"] == "cancelled"
+    assert res_data["order"]["paymentStatus"] == "refunded"
     assert res_data["order"]["refundedAt"] is not None
 
     # Idempotent replay
@@ -496,7 +497,7 @@ def test_admin_payout_list_includes_upi_and_mark_sent(make_creator: Any) -> None
     )
     assert sent_resp.status_code == 200, sent_resp.json()
     sdata = sent_resp.json()["data"]
-    assert sdata["payout"]["status"] == "released"
+    assert sdata["payout"]["status"] == "paid"
     assert sdata["payout"]["reference"] == "UPI-REF-998877"
     assert sdata["payout"]["utr"] == "UPI-REF-998877"
     assert sdata["payout"]["upiId"] == "payout.creator@okicici"
@@ -504,7 +505,7 @@ def test_admin_payout_list_includes_upi_and_mark_sent(make_creator: Any) -> None
     assert sdata["audit"]["hash"]
 
     w.refresh_from_db()
-    assert w.status == "released"
+    assert w.status == "paid"
     assert w.processed_at is not None
     assert AuditLog.objects.filter(actor=fin_admin, action="payout.mark_sent", entity_id=str(w.id)).exists()
     assert Notification.objects.filter(user=cr.user, type="payout_sent").exists()

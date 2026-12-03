@@ -11,7 +11,7 @@ from typing import Any
 from django.utils import timezone
 
 from apps.core.exceptions import Conflict
-from apps.orders.models import Order
+from apps.orders.models import Order, PaymentStatus
 from apps.orders.models import OrderStatus as S
 
 BRAND, CREATOR, ADMIN, SYSTEM = "brand", "creator", "admin", "system"
@@ -91,6 +91,7 @@ def transition(order: Order, event: str, role: str) -> tuple[str, str]:
     order.version += 1
     if rule.to == S.FUNDED:
         order.funded_at = now
+        order.payment_status = PaymentStatus.PAID
         # The creator always gets their full delivery window from funding. Otherwise an order funded late (e.g.
         # an offer funded after its deadline) could be cancelled by the brand as "missed" straight away.
         earliest = now + timedelta(days=order.delivery_days)
@@ -104,6 +105,11 @@ def transition(order: Order, event: str, role: str) -> tuple[str, str]:
         order.approved_at = now
     elif rule.to == S.COMPLETED:
         order.completed_at = now
+        order.released_at = getattr(order, "released_at", None) or now
+        order.payment_status = PaymentStatus.RELEASED
+    elif rule.to == S.REFUNDED:
+        order.refunded_at = getattr(order, "refunded_at", None) or now
+        order.payment_status = PaymentStatus.REFUNDED
     elif rule.to in (S.CANCELLED, S.REFUND_PENDING):
         order.cancelled_at = now
     return from_status, rule.to
@@ -113,6 +119,7 @@ def force_release_order(order: Order, admin_user: Any) -> None:
     """Admin force release escrow to creator."""
     now = timezone.now()
     order.status = S.COMPLETED
+    order.payment_status = PaymentStatus.RELEASED
     order.completed_at = now
     order.released_at = now
     order.forced_by = admin_user
@@ -120,9 +127,11 @@ def force_release_order(order: Order, admin_user: Any) -> None:
 
 
 def force_refund_order(order: Order, admin_user: Any) -> None:
-    """Admin force refund escrow to brand."""
+    """Admin force refund escrow to brand (moves order to cancelled, paymentStatus refunded)."""
     now = timezone.now()
-    order.status = S.REFUNDED
+    order.status = S.CANCELLED
+    order.payment_status = PaymentStatus.REFUNDED
+    order.cancelled_at = now
     order.refunded_at = now
     order.forced_by = admin_user
     order.version += 1

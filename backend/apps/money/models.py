@@ -65,11 +65,19 @@ class CreatorWallet(BaseModel):
 class WithdrawalRequest(BaseModel):
     creator = models.ForeignKey("creators.Creator", on_delete=models.CASCADE, related_name="withdrawals")
     wallet = models.ForeignKey(CreatorWallet, on_delete=models.CASCADE, related_name="withdrawals")
+    order = models.ForeignKey(
+        "orders.Order", null=True, blank=True, on_delete=models.SET_NULL, related_name="payouts"
+    )
     amount_paise = models.BigIntegerField()
     currency = models.CharField(max_length=3, default="INR")
     payout_method = models.CharField(max_length=16)  # "upi" | "bank_transfer"
     payout_details = models.JSONField(default=dict)
-    status = models.CharField(max_length=24, default="pending")  # pending, processing, completed, rejected
+    status = models.CharField(
+        max_length=24, default="pending"
+    )  # pending, processing, paid, released, completed, rejected
+    brand_confirmed = models.BooleanField(default=False)
+    brand_confirmed_at = models.DateTimeField(null=True, blank=True)
+    brand_confirmed_note = models.TextField(max_length=1000, blank=True, default="")
     rejection_reason = models.CharField(max_length=255, blank=True)
     processed_at = models.DateTimeField(null=True, blank=True)
 

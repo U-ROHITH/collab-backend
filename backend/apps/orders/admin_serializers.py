@@ -3,7 +3,8 @@ from typing import Any
 from django.utils import timezone
 from rest_framework import serializers
 
-from apps.core.serializers import StrictSerializer, normalize_utr
+from apps.core.serializers import MoneyField, StrictSerializer, normalize_utr
+from apps.creators.serializers import money
 from apps.kyc.admin_serializers import AdminAuditOutput
 from apps.money.serializers import PaymentReceiptOutput, extract_creator_upi
 from apps.orders.models import Dispute, Order, Review
@@ -51,6 +52,10 @@ class AdminReviewActionResult(serializers.Serializer):
 
 class AdminOrderListOutput(serializers.ModelSerializer):
     statusLabel = serializers.SerializerMethodField()  # noqa: N815
+    paymentStatus = serializers.CharField(source="payment_status")  # noqa: N815
+    paymentUtr = serializers.CharField(source="payment_utr")  # noqa: N815
+    refundUtr = serializers.CharField(source="refund_utr")  # noqa: N815
+    price = serializers.SerializerMethodField()
     brand = serializers.SerializerMethodField()
     creator = serializers.SerializerMethodField()
     subtotalPaise = serializers.IntegerField(source="subtotal_paise")  # noqa: N815
@@ -77,6 +82,10 @@ class AdminOrderListOutput(serializers.ModelSerializer):
             "brief",
             "status",
             "statusLabel",
+            "paymentStatus",
+            "paymentUtr",
+            "refundUtr",
+            "price",
             "brand",
             "creator",
             "subtotalPaise",
@@ -107,6 +116,9 @@ class AdminOrderListOutput(serializers.ModelSerializer):
 
     def get_statusLabel(self, obj: Order) -> str:  # noqa: N802
         return get_order_status_label(obj.status)
+
+    def get_price(self, obj: Order) -> dict[str, Any]:
+        return money(obj.subtotal_paise)  # type: ignore[return-value]
 
     def get_creator(self, obj: Order) -> dict[str, Any]:
         from apps.core.media import sign_media_url
@@ -222,6 +234,33 @@ class AdminEscrowActionInput(StrictSerializer):
     disputeId = serializers.UUIDField(required=False, allow_null=True)  # noqa: N815
 
 
+class AdminOrderRefundInput(StrictSerializer):
+    utr = serializers.CharField(required=False, allow_blank=True, max_length=64, default="")
+    amount = MoneyField(required=False, allow_null=True)
+    amountPaise = serializers.IntegerField(required=False, allow_null=True, min_value=1)  # noqa: N815
+    note = serializers.CharField(required=False, allow_blank=True, max_length=1000, default="")
+    reason = serializers.CharField(required=False, allow_blank=True, min_length=12, max_length=1000, default="")
+    disputeId = serializers.UUIDField(required=False, allow_null=True)  # noqa: N815
+
+    def to_internal_value(self, data: Any) -> Any:
+        if isinstance(data, dict) and "amount" in data and isinstance(data["amount"], str) and "." in data["amount"]:
+            from decimal import Decimal, InvalidOperation
+
+            mut = dict(data)
+            try:
+                dec = Decimal(mut["amount"])
+            except InvalidOperation:
+                raise serializers.ValidationError({"amount": ["Enter a valid amount."]}) from None
+            mut["amount"] = int((dec * 100).to_integral_value())
+            data = mut
+        return super().to_internal_value(data)
+
+    def validate_utr(self, value: str) -> str:
+        if not value or not value.strip():
+            return ""
+        return normalize_utr(value)
+
+
 class AdminEscrowActionResult(serializers.Serializer):
     order = AdminOrderListOutput()
     audit = AdminAuditOutput()
@@ -235,6 +274,7 @@ class AdminOrderMarkPaidInput(StrictSerializer):
     method = serializers.CharField(required=False, allow_blank=True, max_length=40, default="")
     amount = serializers.DecimalField(max_digits=12, decimal_places=2, required=False, allow_null=True, min_value=1)
     amountPaise = serializers.IntegerField(required=False, allow_null=True, min_value=1)  # noqa: N815
+    paidAt = serializers.DateTimeField(required=False, allow_null=True)  # noqa: N815
     note = serializers.CharField(required=False, allow_blank=True, max_length=1000, default="")
     reason = serializers.CharField(required=False, allow_blank=True, max_length=500, default="")
 
@@ -242,6 +282,21 @@ class AdminOrderMarkPaidInput(StrictSerializer):
         if not value or not value.strip():
             return ""
         return normalize_utr(value)
+
+
+class AdminPaymentClaimRejectInput(StrictSerializer):
+    reason = serializers.CharField(min_length=3, max_length=1000)
+
+    def validate_reason(self, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) < 3:
+            raise serializers.ValidationError("Enter a rejection reason (at least 3 characters).")
+        return cleaned
+
+
+class AdminPaymentClaimRejectResult(serializers.Serializer):
+    order = AdminOrderListOutput()
+    audit = AdminAuditOutput()
 
 
 class AdminOrderMarkPaidResult(serializers.Serializer):

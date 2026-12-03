@@ -4,15 +4,17 @@ from uuid import UUID
 
 from django.conf import settings
 from django.db import IntegrityError, transaction
-from django.db.models import Max
+from django.db.models import Max, Q
 from django.utils import timezone
+from rest_framework.exceptions import ValidationError
 
 from apps.brands.models import Brand
 from apps.core.exceptions import Conflict, DomainError, Forbidden, NotFound
+from apps.core.serializers import format_inr_amount
 from apps.creators.models import Creator
 from apps.identity.models import Role, User
 from apps.money.fees import FeeConfig, compute_order_amounts
-from apps.notifications.services import notify
+from apps.notifications.services import notify, notify_admins
 from apps.orders import state_machine
 from apps.orders.models import (
     Deliverable,
@@ -22,6 +24,7 @@ from apps.orders.models import (
     Order,
     OrderEvent,
     OrderStatus,
+    PaymentStatus,
     Review,
 )
 from apps.orders.selectors import orders_visible_to
@@ -152,24 +155,36 @@ def approve(*, actor: User, order_id: UUID) -> Order:
         if order.creator_payout_paise > 0:
             wallet, _ = CreatorWallet.objects.select_for_update().get_or_create(creator=order.creator)
             already_queued = WithdrawalRequest.objects.filter(
-                creator=order.creator, payout_details__orderId=str(order.id)
-            ).exists()
+                creator=order.creator
+            ).filter(Q(order=order) | Q(payout_details__orderId=str(order.id))).exists()
             if not already_queued:
+                details: dict[str, Any] = {"orderId": str(order.id)}
+                if getattr(order.creator, "upi_id", ""):
+                    details["upiId"] = order.creator.upi_id.strip()
                 WithdrawalRequest.objects.create(
                     creator=order.creator,
                     wallet=wallet,
+                    order=order,
                     amount_paise=order.creator_payout_paise,
                     currency="INR",
                     payout_method="upi",
-                    payout_details={"orderId": str(order.id)},
+                    payout_details=details,
                     status="pending",
                 )
-        _notify_other(order, actor, "order_approved", f"Your work on {order.title} was approved")
+        rupees_str = format_inr_amount(order.creator_payout_paise)
+        if order.creator and order.creator.user_id:
+            notify(
+                user_id=order.creator.user_id,
+                type="order_approved",
+                title=f"Approved. Linkloom will send ₹{rupees_str} to your UPI ID",
+                data={"orderId": str(order.pk), "amountPaise": order.creator_payout_paise},
+            )
     return order
 
 
 def submit_payment_claim(*, actor: User, order_id: UUID, utr: str, amount_paise: int) -> tuple[Order, Any]:
-    """Record a brand's manual UPI payment claim as a payments support ticket while staying awaiting_payment."""
+    """Record a brand's manual UPI payment claim, open a payments ticket, and notify admins."""
+    from apps.money.models import PaymentReceipt
     from apps.support.models import TicketTopic
     from apps.support.services import create_ticket
 
@@ -182,22 +197,56 @@ def submit_payment_claim(*, actor: User, order_id: UUID, utr: str, amount_paise:
                 f"Payment claim can only be submitted while awaiting payment (current status: '{order.status}').",
                 code="INVALID_STATUS",
             )
+        if amount_paise not in {order.subtotal_paise, order.brand_total_paise}:
+            raise ValidationError({"amount": ["Amount must match the order price."]})
 
-    title_snippet = (order.title or str(order.id))[:45]
-    subject = f"UPI payment claim UTR {utr} for {title_snippet}"[:120]
-    message = (
-        f"Brand submitted manual UPI payment claim for order {order.id} ({order.title}).\n"
-        f"UTR: {utr}\n"
-        f"Claimed amount: ₹{amount_paise / 100:.2f} ({amount_paise} paise)\n"
-        f"Expected order total: ₹{order.brand_total_paise / 100:.2f} ({order.brand_total_paise} paise)"
-    )
-    ticket = create_ticket(
-        user=actor,
-        topic=TicketTopic.PAYMENTS,
-        subject=subject,
-        message=message,
-        order_id=order.id,
-    )
+        utr_used_elsewhere = (
+            Order.objects.filter(payment_utr=utr).exclude(pk=order.pk).exists()
+            or PaymentReceipt.objects.filter(gateway_payment_id=utr).exclude(order=order).exists()
+        )
+        if utr_used_elsewhere:
+            raise Conflict("This UTR has already been used on another order.", code="UTR_ALREADY_USED")
+
+        now = timezone.now()
+        order.payment_status = PaymentStatus.SUBMITTED
+        order.payment_utr = utr
+        order.payment_claimed_amount_paise = amount_paise
+        order.payment_claimed_at = now
+        order.payment_claim_rejected_reason = ""
+        try:
+            order.save(
+                update_fields=[
+                    "payment_status",
+                    "payment_utr",
+                    "payment_claimed_amount_paise",
+                    "payment_claimed_at",
+                    "payment_claim_rejected_reason",
+                    "updated_at",
+                ]
+            )
+        except IntegrityError:
+            raise Conflict("This UTR has already been used on another order.", code="UTR_ALREADY_USED") from None
+
+        subject = f"Escrow payment {utr}: {order.title}"[:120]
+        message = (
+            f"Brand submitted manual UPI payment claim for order {order.id} ({order.title}).\n"
+            f"UTR: {utr}\n"
+            f"Claimed amount: ₹{amount_paise / 100:.2f} ({amount_paise} paise)\n"
+            f"Order price: ₹{order.subtotal_paise / 100:.2f} ({order.subtotal_paise} paise)"
+        )
+        ticket = create_ticket(
+            user=actor,
+            topic=TicketTopic.PAYMENTS,
+            subject=subject,
+            message=message,
+            order_id=order.id,
+        )
+        notify_admins(
+            type="payment_claim_submitted",
+            title=f"Escrow payment claim ({utr}): {order.title}",
+            body=f"Claimed ₹{format_inr_amount(amount_paise)} for order {order.id}",
+            data={"orderId": str(order.id), "utr": utr, "amountPaise": amount_paise},
+        )
     return order, ticket
 
 
@@ -303,11 +352,18 @@ def system_event(*, order_id: UUID, event: str, reason: str = "") -> Order:
             from apps.messaging.models import Conversation
 
             Conversation.objects.get_or_create(brand=order.brand, creator=order.creator)
-            for uid in _parties(order):
+            if order.brand and order.brand.owner_id:
                 notify(
-                    user_id=uid,
+                    user_id=order.brand.owner_id,
                     type="order_funded",
-                    title=f"Payment received for {order.title}",
+                    title="Payment received, the deal is in escrow",
+                    data={"orderId": str(order.pk)},
+                )
+            if order.creator and order.creator.user_id:
+                notify(
+                    user_id=order.creator.user_id,
+                    type="order_funded",
+                    title="Brand has paid, you can start",
                     data={"orderId": str(order.pk)},
                 )
     return order

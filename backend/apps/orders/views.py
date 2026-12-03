@@ -139,11 +139,14 @@ class PaymentClaimView(APIView):
         from apps.support.serializers import SupportTicketDetailOutput
 
         payload = {
+            "order": _out(order, request),
             "ticket": SupportTicketDetailOutput(ticket, context={"request": request}).data,
             "orderId": str(order.id),
             "orderStatus": order.status,
+            "paymentStatus": order.payment_status,
             "utr": v["utr"],
             "amount": money(v["amount"]),
+            "claimedAt": order.payment_claimed_at,
         }
         return Response(payload, status=status.HTTP_201_CREATED)
 
@@ -244,8 +247,7 @@ def _money(paise: int) -> dict:
 
 
 class CreatorEarningsView(APIView):
-    """Creator's earnings summary. `payoutsEnabled` is false until Razorpay Route payouts ship;
-    hide withdraw/payout-history screens until it flips."""
+    """Creator's earnings summary, payout items, and financial history."""
 
     permission_classes = [IsCreator]
 
@@ -259,14 +261,131 @@ class CreatorEarningsView(APIView):
                 "ordersInEscrow": serializers.IntegerField(),
                 "ordersEarned": serializers.IntegerField(),
                 "payoutsEnabled": serializers.BooleanField(),
+                "items": serializers.ListField(),
+                "history": serializers.ListField(),
             },
         )
     )
     def get(self, request: Request) -> Response:
+        from apps.money.models import WithdrawalRequest
+        from apps.money.serializers import extract_creator_upi
+        from apps.orders.models import Order, OrderStatus, PaymentStatus
+
         creator = getattr(request.user, "creator", None)
         if creator is None:
             raise NotFound("Creator profile not found.")
         t = creator_earnings(creator.pk)
+
+        payouts = list(
+            WithdrawalRequest.objects.filter(creator=creator)
+            .select_related("creator", "creator__user", "creator__user__kyc", "order", "order__brand")
+            .order_by("-created_at")
+        )
+        orders_by_id = {
+            o.id: o
+            for o in Order.objects.filter(creator=creator)
+            .select_related("brand")
+            .prefetch_related("receipts")
+            .order_by("-created_at")
+        }
+
+        items: list[dict[str, object]] = []
+        history: list[dict[str, object]] = []
+        covered_order_ids = set()
+
+        for p in payouts:
+            details = p.payout_details if isinstance(p.payout_details, dict) else {}
+            linked_order = p.order
+            if linked_order is None and details.get("orderId"):
+                try:
+                    linked_order = orders_by_id.get(UUID(str(details["orderId"])))
+                except (ValueError, TypeError):
+                    linked_order = None
+            if linked_order is not None:
+                covered_order_ids.add(linked_order.id)
+
+            utr = details.get("utr") or details.get("reference") or None
+            upi_id = extract_creator_upi(p)
+            if p.status in ("paid", "released", "completed"):
+                item_status = "paid"
+            elif p.status == "rejected":
+                item_status = "rejected"
+            else:
+                item_status = "pending"
+
+            base_item = {
+                "payoutId": str(p.id),
+                "orderId": str(linked_order.id) if linked_order else (details.get("orderId") or None),
+                "orderTitle": linked_order.title if linked_order else None,
+                "brandName": linked_order.brand.name if (linked_order and linked_order.brand) else None,
+                "amount": _money(p.amount_paise),
+                "upiId": upi_id,
+                "utr": utr,
+                "note": details.get("note") or None,
+                "status": item_status,
+                "sentAt": p.processed_at,
+                "createdAt": p.created_at,
+            }
+            if item_status in ("pending", "paid"):
+                items.append(base_item)
+            if item_status == "paid":
+                history.append({
+                    **base_item,
+                    "type": "mark_sent",
+                    "event": "payout_sent",
+                    "timestamp": p.processed_at or p.updated_at,
+                })
+
+        for order in orders_by_id.values():
+            brand_name = order.brand.name if order.brand else ""
+            if order.status == OrderStatus.APPROVED and order.id not in covered_order_ids:
+                items.append({
+                    "payoutId": None,
+                    "orderId": str(order.id),
+                    "orderTitle": order.title,
+                    "brandName": brand_name,
+                    "amount": _money(order.creator_payout_paise),
+                    "upiId": (getattr(creator, "upi_id", "") or None),
+                    "utr": None,
+                    "note": None,
+                    "status": "pending",
+                    "sentAt": None,
+                    "createdAt": order.approved_at or order.created_at,
+                })
+            receipt = order.receipts.order_by("-created_at").first()
+            if receipt or order.funded_at:
+                ts = order.funded_at or (receipt.created_at if receipt else order.created_at)
+                history.append({
+                    "type": "mark_paid",
+                    "event": "payment_confirmed",
+                    "status": "paid",
+                    "orderId": str(order.id),
+                    "orderTitle": order.title,
+                    "brandName": brand_name,
+                    "amount": _money(order.creator_payout_paise),
+                    "utr": (receipt.gateway_payment_id if receipt else "") or order.payment_utr or None,
+                    "timestamp": ts,
+                    "createdAt": ts,
+                })
+            if order.payment_status == PaymentStatus.REFUNDED or order.refunded_at:
+                ts = order.refunded_at or order.updated_at
+                amt = order.refund_amount_paise if order.refund_amount_paise is not None else order.creator_payout_paise
+                history.append({
+                    "type": "refund",
+                    "event": "order_refunded",
+                    "status": "refunded",
+                    "orderId": str(order.id),
+                    "orderTitle": order.title,
+                    "brandName": brand_name,
+                    "amount": _money(amt),
+                    "utr": order.refund_utr or None,
+                    "note": order.refund_note or None,
+                    "timestamp": ts,
+                    "createdAt": ts,
+                })
+
+        history.sort(key=lambda entry: entry["timestamp"], reverse=True)  # type: ignore[arg-type, return-value]
+
         return Response(
             {
                 "inEscrow": _money(t["in_escrow"]),
@@ -275,5 +394,7 @@ class CreatorEarningsView(APIView):
                 "ordersInEscrow": t["orders_in_escrow"],
                 "ordersEarned": t["orders_earned"],
                 "payoutsEnabled": settings.PAYOUTS_ENABLED,
+                "items": items,
+                "history": history,
             }
         )

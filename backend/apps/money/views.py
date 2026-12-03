@@ -267,3 +267,101 @@ class WithdrawalRequestView(APIView):
             payout_details=validated["payoutDetails"],
         )
         return Response(WithdrawalOutput(withdrawal).data, status=status.HTTP_201_CREATED)
+
+
+class BrandPaymentsHistoryView(APIView):
+    """Brand's payment history across mark-paid, mark-sent, refund, and submitted claims."""
+
+    permission_classes = [IsBrand]
+    throttle_scope = "user"
+
+    @extend_schema(responses=None)
+    def get(self, request: Request) -> Response:
+        from apps.orders.models import Order, PaymentStatus
+
+        brand = my_brand(request)
+        orders = (
+            Order.objects.filter(brand=brand)
+            .select_related("creator", "brand")
+            .prefetch_related("receipts", "payouts")
+            .order_by("-created_at")
+        )
+        entries: list[dict[str, object]] = []
+        for order in orders:
+            creator_name = order.creator.display_name if order.creator else ""
+            if order.payment_status == PaymentStatus.SUBMITTED:
+                ts = order.payment_claimed_at or order.updated_at
+                amt = order.payment_claimed_amount_paise or order.brand_total_paise
+                entries.append({
+                    "type": "payment_claim",
+                    "event": "payment_claim_submitted",
+                    "status": "submitted",
+                    "orderId": str(order.id),
+                    "orderTitle": order.title,
+                    "creatorName": creator_name,
+                    "amount": money(amt),
+                    "utr": order.payment_utr or None,
+                    "timestamp": ts,
+                    "createdAt": ts,
+                })
+
+            receipt = order.receipts.order_by("-created_at").first()
+            if receipt or order.funded_at:
+                ts = order.funded_at or (receipt.created_at if receipt else order.updated_at)
+                amt = receipt.amount_paise if receipt else order.brand_total_paise
+                utr = (receipt.gateway_payment_id if receipt else "") or order.payment_utr or None
+                entries.append({
+                    "type": "mark_paid",
+                    "event": "payment_confirmed",
+                    "status": "paid",
+                    "orderId": str(order.id),
+                    "orderTitle": order.title,
+                    "creatorName": creator_name,
+                    "amount": money(amt),
+                    "utr": utr,
+                    "paidAt": ts,
+                    "timestamp": ts,
+                    "createdAt": ts,
+                })
+
+            for payout in order.payouts.all():
+                if payout.status in ("paid", "released", "completed"):
+                    details = payout.payout_details if isinstance(payout.payout_details, dict) else {}
+                    ts = payout.processed_at or payout.updated_at
+                    utr = details.get("utr") or details.get("reference") or None
+                    entries.append({
+                        "type": "mark_sent",
+                        "event": "payout_sent",
+                        "status": "released",
+                        "payoutId": str(payout.id),
+                        "orderId": str(order.id),
+                        "orderTitle": order.title,
+                        "creatorName": creator_name,
+                        "amount": money(payout.amount_paise),
+                        "utr": utr,
+                        "note": details.get("note") or None,
+                        "sentAt": ts,
+                        "timestamp": ts,
+                        "createdAt": ts,
+                    })
+
+            if order.payment_status == PaymentStatus.REFUNDED or order.refunded_at:
+                ts = order.refunded_at or order.updated_at
+                amt = order.refund_amount_paise if order.refund_amount_paise is not None else order.brand_total_paise
+                entries.append({
+                    "type": "refund",
+                    "event": "order_refunded",
+                    "status": "refunded",
+                    "orderId": str(order.id),
+                    "orderTitle": order.title,
+                    "creatorName": creator_name,
+                    "amount": money(amt),
+                    "utr": order.refund_utr or None,
+                    "note": order.refund_note or None,
+                    "refundedAt": ts,
+                    "timestamp": ts,
+                    "createdAt": ts,
+                })
+
+        entries.sort(key=lambda item: item["timestamp"], reverse=True)  # type: ignore[arg-type, return-value]
+        return Response(entries)

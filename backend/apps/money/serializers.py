@@ -203,5 +203,7 @@ class WithdrawalOutput(serializers.ModelSerializer):
         return self.get_utr(obj)
 
     def get_orderId(self, obj: WithdrawalRequest) -> str | None:  # noqa: N802
+        if getattr(obj, "order_id", None):
+            return str(obj.order_id)
         details = obj.payout_details if isinstance(obj.payout_details, dict) else {}
         return details.get("orderId") or None
