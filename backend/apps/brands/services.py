@@ -11,12 +11,17 @@ from apps.identity.models import User
 
 _BRAND_FIELDS = {
     "name": "name",
+    "about": "about",
+    "contactName": "contact_name",
+    "email": "email",
     "website": "website",
     "industry": "industry",
     "legalName": "legal_name",
     "gstin": "gstin",
     "stateCode": "state_code",
     "billingAddress": "billing_address",
+    "instagram": "instagram",
+    "linkedin": "linkedin",
     "logoUrl": "logo_url",
     "logo": "logo_url",
     "avatarUrl": "logo_url",
@@ -33,12 +38,58 @@ _SENTINEL = object()
 
 
 def create_brand_for_user(*, user: User, name: str) -> Brand:
-    return Brand.objects.create(owner=user, name=name)
+    return Brand.objects.create(
+        owner=user,
+        name=name,
+        phone=user.phone or "",
+        email=user.email or "",
+    )
 
 
 def update_brand(*, brand: Brand, data: dict[str, Any]) -> Brand:
     data = dict(data)
     phone = data.pop("phone", _SENTINEL)
+    if "email" in data and data["email"] is None:
+        data["email"] = ""
+    for social_key in ("instagram", "linkedin"):
+        if social_key in data and data[social_key] is None:
+            data[social_key] = ""
+
+    social_links = dict(brand.social_links if isinstance(brand.social_links, dict) else {})
+    socials_changed = False
+    for map_key in ("socials", "socialLinks"):
+        incoming = data.pop(map_key, _SENTINEL)
+        if incoming is not _SENTINEL:
+            socials_changed = True
+            if isinstance(incoming, dict):
+                for k, v in incoming.items():
+                    cleaned_val = (v or "").strip()
+                    if k in ("instagram", "linkedin") and k not in data:
+                        data[k] = cleaned_val
+                    if cleaned_val:
+                        social_links[k] = cleaned_val
+                    else:
+                        social_links.pop(k, None)
+    for extra_key in ("twitter", "youtube", "facebook"):
+        if extra_key in data:
+            socials_changed = True
+            val = (data.pop(extra_key) or "").strip()
+            if val:
+                social_links[extra_key] = val
+            else:
+                social_links.pop(extra_key, None)
+    for primary_social in ("instagram", "linkedin"):
+        if primary_social in data:
+            socials_changed = True
+            val = (data[primary_social] or "").strip()
+            data[primary_social] = val
+            if val:
+                social_links[primary_social] = val
+            else:
+                social_links.pop(primary_social, None)
+    if socials_changed:
+        brand.social_links = social_links
+
     logo_upload_id = data.pop("logoUploadId", None)
     if logo_upload_id:
         from apps.uploads.models import Upload
@@ -77,6 +128,8 @@ def update_brand(*, brand: Brand, data: dict[str, Any]) -> Brand:
     update_fields = list(changes.keys())
     if "billing_address" not in update_fields:
         update_fields.append("billing_address")
+    if socials_changed and "social_links" not in update_fields:
+        update_fields.append("social_links")
     update_fields.append("updated_at")
 
     with transaction.atomic():
@@ -84,6 +137,9 @@ def update_brand(*, brand: Brand, data: dict[str, Any]) -> Brand:
             from apps.identity.services import update_user_phone
 
             update_user_phone(user=brand.owner, raw_phone=phone)
+            brand.phone = brand.owner.phone or ""
+            if "phone" not in update_fields:
+                update_fields.append("phone")
         brand.save(update_fields=update_fields)
     return brand
 

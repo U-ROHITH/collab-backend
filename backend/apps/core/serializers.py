@@ -46,6 +46,20 @@ def format_inr_amount(paise: int) -> str:
     return f"{paise / 100:.2f}"
 
 
+def serialize_admin_user_summary(user: Any) -> dict[str, Any] | None:
+    """Account metadata block shared by Super Admin creator and brand detail endpoints."""
+    if not user:
+        return None
+    return {
+        "id": str(user.id),
+        "email": user.email,
+        "fullName": user.full_name or "",
+        "phone": user.phone or None,
+        "dateJoined": user.date_joined,
+        "lastLogin": user.last_login,
+    }
+
+
 class StrictMixin:
     def to_internal_value(self, data: Any) -> Any:
         if isinstance(data, Mapping):

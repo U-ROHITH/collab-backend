@@ -146,7 +146,12 @@ class AdminCreatorDetailView(APIView):
 
     @extend_schema(responses={200: AdminCreatorDetailOutput})
     def get(self, request: Request, id: UUID) -> Response:
-        creator = Creator.objects.select_related("user", "user__kyc").filter(pk=id).first()
+        creator = (
+            Creator.objects.select_related("user", "user__kyc")
+            .prefetch_related("packages", "media__upload")
+            .filter(pk=id)
+            .first()
+        )
         if creator is None:
             raise NotFound("Creator not found.")
         return Response(AdminCreatorDetailOutput(creator).data)

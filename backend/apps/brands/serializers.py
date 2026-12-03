@@ -31,10 +31,19 @@ class BrandOutput(serializers.ModelSerializer):
     userId = serializers.UUIDField(source="owner_id", read_only=True)  # noqa: N815
     email = serializers.SerializerMethodField()
     phone = serializers.SerializerMethodField()
+    about = serializers.CharField(allow_blank=True)
+    contactName = serializers.CharField(source="contact_name", allow_blank=True)  # noqa: N815
     legalName = serializers.CharField(source="legal_name")  # noqa: N815
     stateCode = serializers.CharField(source="state_code")  # noqa: N815
     billingAddress = serializers.SerializerMethodField()  # noqa: N815
     billingEmail = serializers.SerializerMethodField()  # noqa: N815
+    instagram = serializers.CharField(allow_blank=True)
+    linkedin = serializers.CharField(allow_blank=True)
+    twitter = serializers.SerializerMethodField()
+    youtube = serializers.SerializerMethodField()
+    facebook = serializers.SerializerMethodField()
+    socials = serializers.SerializerMethodField()
+    socialLinks = serializers.SerializerMethodField()  # noqa: N815
     # The same logo under every name the frontend reads.
     logoUrl = serializers.SerializerMethodField(method_name="get_logo")  # noqa: N815
     avatarUrl = serializers.SerializerMethodField(method_name="get_logo")  # noqa: N815
@@ -59,8 +68,17 @@ class BrandOutput(serializers.ModelSerializer):
             "email",
             "phone",
             "name",
+            "about",
+            "contactName",
             "website",
             "industry",
+            "instagram",
+            "linkedin",
+            "twitter",
+            "youtube",
+            "facebook",
+            "socials",
+            "socialLinks",
             "logoUrl",
             "avatarUrl",
             "logo_url",
@@ -95,19 +113,45 @@ class BrandOutput(serializers.ModelSerializer):
 
     def get_billingEmail(self, obj: Brand) -> str:  # noqa: N802
         if isinstance(obj.billing_address, dict):
-            return obj.billing_address.get("email") or getattr(obj.owner, "email", "") or ""
-        return getattr(obj.owner, "email", "") or ""
+            return obj.billing_address.get("email") or obj.email or getattr(obj.owner, "email", "") or ""
+        return obj.email or getattr(obj.owner, "email", "") or ""
 
     def get_email(self, obj: Brand) -> str | None:
-        return obj.owner.email if obj.owner else None
+        return obj.email or (obj.owner.email if obj.owner else None)
 
     def get_phone(self, obj: Brand) -> str | None:
-        return obj.owner.phone if obj.owner else None
+        return obj.phone or (obj.owner.phone if obj.owner else None)
+
+    def _extra_socials(self, obj: Brand) -> dict[str, Any]:
+        return obj.social_links if isinstance(obj.social_links, dict) else {}
+
+    def get_twitter(self, obj: Brand) -> str:
+        return str(self._extra_socials(obj).get("twitter") or "")
+
+    def get_youtube(self, obj: Brand) -> str:
+        return str(self._extra_socials(obj).get("youtube") or "")
+
+    def get_facebook(self, obj: Brand) -> str:
+        return str(self._extra_socials(obj).get("facebook") or "")
+
+    def get_socials(self, obj: Brand) -> dict[str, Any]:
+        combined = {k: v for k, v in self._extra_socials(obj).items() if v}
+        if obj.instagram:
+            combined["instagram"] = obj.instagram
+        if obj.linkedin:
+            combined["linkedin"] = obj.linkedin
+        return combined
+
+    def get_socialLinks(self, obj: Brand) -> dict[str, Any]:  # noqa: N802
+        return self.get_socials(obj)
 
 
 class BrandInput(StrictSerializer):
     name = serializers.CharField(max_length=120, required=False)
+    about = serializers.CharField(max_length=2000, required=False, allow_blank=True)
+    contactName = serializers.CharField(max_length=120, required=False, allow_blank=True)  # noqa: N815
     phone = serializers.CharField(max_length=20, required=False, allow_blank=True, allow_null=True)
+    email = serializers.EmailField(required=False, allow_blank=True, allow_null=True)
     website = serializers.CharField(max_length=300, required=False, allow_blank=True, allow_null=True)
     industry = serializers.CharField(max_length=80, required=False, allow_blank=True)
     category = serializers.CharField(max_length=80, required=False, allow_blank=True)
@@ -116,6 +160,17 @@ class BrandInput(StrictSerializer):
     stateCode = serializers.CharField(max_length=10, required=False, allow_blank=True)  # noqa: N815
     billingAddress = serializers.JSONField(required=False)  # noqa: N815
     billingEmail = serializers.EmailField(required=False, allow_blank=True, allow_null=True)  # noqa: N815
+    instagram = serializers.CharField(max_length=300, required=False, allow_blank=True, allow_null=True)
+    linkedin = serializers.CharField(max_length=300, required=False, allow_blank=True, allow_null=True)
+    twitter = serializers.CharField(max_length=300, required=False, allow_blank=True, allow_null=True)
+    youtube = serializers.CharField(max_length=300, required=False, allow_blank=True, allow_null=True)
+    facebook = serializers.CharField(max_length=300, required=False, allow_blank=True, allow_null=True)
+    socials = serializers.DictField(
+        child=serializers.CharField(max_length=300, allow_blank=True), required=False, allow_null=True
+    )
+    socialLinks = serializers.DictField(  # noqa: N815
+        child=serializers.CharField(max_length=300, allow_blank=True), required=False, allow_null=True
+    )
     logoUrl = serializers.CharField(max_length=2000, required=False, allow_blank=True, allow_null=True)  # noqa: N815
     logo = serializers.CharField(max_length=2000, required=False, allow_blank=True, allow_null=True)
     avatarUrl = serializers.CharField(max_length=2000, required=False, allow_blank=True, allow_null=True)  # noqa: N815

@@ -374,9 +374,35 @@ class CreatorCardOutput(serializers.ModelSerializer):
         return money(getattr(obj, "starting_price", None))
 
 
+def serialize_portfolio_items(raw_items: Any) -> list[dict[str, str]]:
+    """Return portfolio items with signed media/redirect URLs and titles."""
+    if not isinstance(raw_items, list):
+        return []
+    out: list[dict[str, str]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        raw_url = str(item.get("url") or "").strip()
+        if not raw_url:
+            continue
+        out.append({
+            "url": sign_media_url(raw_url) or raw_url,
+            "title": str(item.get("title") or "").strip(),
+        })
+    return out
+
+
 class GalleryItemOutput(serializers.Serializer):
     id = serializers.UUIDField()
-    url = serializers.URLField()
+    url = serializers.SerializerMethodField()
+    title = serializers.SerializerMethodField()
+
+    def get_url(self, obj: Any) -> str | None:
+        return sign_media_url(getattr(obj, "url", None)) or getattr(obj, "url", None)
+
+    def get_title(self, obj: Any) -> str:
+        upload = getattr(obj, "upload", None)
+        return (getattr(upload, "original_filename", "") or "") if upload else ""
 
 
 class CreatorDetailOutput(CreatorCardOutput):
@@ -399,6 +425,7 @@ class CreatorSelfOutput(CreatorCardOutput):
     phone = serializers.SerializerMethodField()
     approvalStatus = serializers.CharField(source="approval_status")  # noqa: N815
     upiId = serializers.SerializerMethodField()  # noqa: N815
+    portfolio = serializers.SerializerMethodField()
     packages = PackageOutput(many=True, read_only=True)
     gallery = GalleryItemOutput(source="media", many=True, read_only=True)
 
@@ -410,6 +437,7 @@ class CreatorSelfOutput(CreatorCardOutput):
             "phone",
             "dob",
             "upiId",
+            "portfolio",
             "approvalStatus",
             "packages",
             "gallery",
@@ -419,10 +447,27 @@ class CreatorSelfOutput(CreatorCardOutput):
         return obj.user.email if obj.user else None
 
     def get_phone(self, obj: Creator) -> str | None:
-        return obj.user.phone if obj.user else None
+        return obj.phone or (obj.user.phone if obj.user else None) or None
 
     def get_upiId(self, obj: Creator) -> str | None:  # noqa: N802
         return obj.upi_id or None
+
+    def get_portfolio(self, obj: Creator) -> list[dict[str, str]]:
+        return serialize_portfolio_items(obj.portfolio)
+
+
+class PortfolioItemInput(StrictSerializer):
+    url = serializers.CharField(max_length=2000)
+    title = serializers.CharField(max_length=200, required=False, allow_blank=True, default="")
+
+    def validate_url(self, value: str) -> str:
+        cleaned = clean_submitted_media_url(value, max_length=2000)
+        if not cleaned:
+            raise serializers.ValidationError("Enter a valid URL.")
+        return cleaned
+
+    def validate_title(self, value: str) -> str:
+        return value.strip()
 
 
 class CreatorProfileInput(StrictSerializer):
@@ -442,6 +487,7 @@ class CreatorProfileInput(StrictSerializer):
     avatar = serializers.CharField(max_length=2000, required=False, allow_blank=True, allow_null=True)
     avatarUploadId = serializers.UUIDField(required=False, allow_null=True)  # noqa: N815
     upiId = serializers.CharField(max_length=320, required=False, allow_blank=True, allow_null=True)  # noqa: N815
+    portfolio = serializers.ListField(child=PortfolioItemInput(), max_length=30, required=False)
     followerCount = FormIntegerField(min_value=0, max_value=2_000_000_000, required=False, allow_null=True)  # noqa: N815
     instagram = PlatformInputField(platform="instagram", required=False, allow_null=True)
     youtube = PlatformInputField(platform="youtube", required=False, allow_null=True)

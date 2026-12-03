@@ -22,6 +22,7 @@ _PROFILE_FIELDS = {
     "avatarUrl": "avatar_url",
     "avatar": "avatar_url",
     "upiId": "upi_id",
+    "portfolio": "portfolio",
 }
 _PACKAGE_FIELDS = {
     "title": "title",
@@ -41,7 +42,12 @@ def _unique_slug(name: str) -> str:
 
 
 def create_creator_for_user(*, user: User, display_name: str) -> Creator:
-    return Creator.objects.create(user=user, display_name=display_name, slug=_unique_slug(display_name))
+    return Creator.objects.create(
+        user=user,
+        display_name=display_name,
+        slug=_unique_slug(display_name),
+        phone=user.phone or "",
+    )
 
 
 def _merge_platforms(creator: Creator, social_links: dict[str, Any], platforms: dict[str, Any]) -> dict[str, Any]:
@@ -147,6 +153,9 @@ def update_creator_profile(*, creator: Creator, data: dict[str, Any]) -> Creator
             from apps.identity.services import update_user_phone
 
             update_user_phone(user=creator.user, raw_phone=phone)
+            creator.phone = creator.user.phone or ""
+            if "phone" not in update_fields:
+                update_fields.append("phone")
         creator.save(update_fields=update_fields)
         if "upi_id" in changes and creator.user_id:
             _sync_creator_upi_to_kyc(creator)

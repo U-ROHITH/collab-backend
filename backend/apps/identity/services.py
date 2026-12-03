@@ -408,6 +408,11 @@ def update_user_phone(*, user: User, raw_phone: str | None) -> User:
                 raise Conflict("An account with this mobile number already exists.", code="USER_EXISTS")
             locked.phone = norm_phone
             locked.save(update_fields=["phone", "updated_at"])
+            from apps.brands.models import Brand
+            from apps.creators.models import Creator
+
+            Creator.objects.filter(user=locked).update(phone=norm_phone)
+            Brand.objects.filter(owner=locked).update(phone=norm_phone)
             AuditLog.objects.create(
                 actor=locked,
                 action="user.phone_updated",
@@ -789,6 +794,8 @@ def anonymise_user(
             creator.upi_id = ""
             creator.dob = None
             creator.gender = ""
+            creator.phone = ""
+            creator.portfolio = []
             creator.social_media_links = {}
             creator.platform_stats = {}
             creator.social_accounts = []
@@ -808,6 +815,13 @@ def anonymise_user(
             brand.industry = ""
             brand.logo_url = ""
             brand.legal_name = ""
+            brand.about = ""
+            brand.contact_name = ""
+            brand.phone = ""
+            brand.email = ""
+            brand.instagram = ""
+            brand.linkedin = ""
+            brand.social_links = {}
             brand.gstin = ""
             brand.state_code = ""
             brand.billing_address = {}

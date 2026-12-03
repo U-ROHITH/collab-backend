@@ -6,6 +6,7 @@ from rest_framework import serializers
 
 from apps.brands.models import Brand
 from apps.campaigns.models import Campaign, ModerationStatus
+from apps.core.serializers import serialize_admin_user_summary
 from apps.identity.models import UserStatus
 
 
@@ -55,10 +56,10 @@ class AdminBrandListOutput(serializers.ModelSerializer):
         return sign_media_url(obj.logo_url)
 
     def get_email(self, obj: Brand) -> str | None:
-        return obj.owner.email if obj.owner else None
+        return obj.email or (obj.owner.email if obj.owner else None)
 
     def get_phone(self, obj: Brand) -> str | None:
-        return obj.owner.phone if obj.owner else None
+        return obj.phone or (obj.owner.phone if obj.owner else None)
 
     def get_kycStatus(self, obj: Brand) -> str:  # noqa: N802
         from apps.kyc.services import status_of
@@ -121,10 +122,22 @@ class AdminBrandListOutput(serializers.ModelSerializer):
 
 
 class AdminBrandDetailOutput(AdminBrandListOutput):
+    about = serializers.CharField(allow_blank=True)
+    stateCode = serializers.CharField(source="state_code", allow_blank=True)  # noqa: N815
+    contactName = serializers.CharField(source="contact_name", allow_blank=True)  # noqa: N815
+    instagram = serializers.CharField(allow_blank=True)
+    linkedin = serializers.CharField(allow_blank=True)
+    twitter = serializers.SerializerMethodField()
+    youtube = serializers.SerializerMethodField()
+    facebook = serializers.SerializerMethodField()
+    socials = serializers.SerializerMethodField()
+    socialLinks = serializers.SerializerMethodField()  # noqa: N815
     companyPan = serializers.CharField(source="company_pan", allow_blank=True)  # noqa: N815
     signatoryName = serializers.CharField(source="signatory_name", allow_blank=True)  # noqa: N815
     signatoryDesignation = serializers.CharField(source="signatory_designation", allow_blank=True)  # noqa: N815
     billingAddress = serializers.JSONField(source="billing_address")  # noqa: N815
+    billingEmail = serializers.SerializerMethodField()  # noqa: N815
+    user = serializers.SerializerMethodField()
     metrics = serializers.SerializerMethodField()
     recentOrders = serializers.SerializerMethodField()  # noqa: N815
     reports = serializers.SerializerMethodField()
@@ -132,16 +145,59 @@ class AdminBrandDetailOutput(AdminBrandListOutput):
 
     class Meta(AdminBrandListOutput.Meta):
         fields = AdminBrandListOutput.Meta.fields + (
+            "about",
+            "stateCode",
+            "contactName",
+            "instagram",
+            "linkedin",
+            "twitter",
+            "youtube",
+            "facebook",
+            "socials",
+            "socialLinks",
             "companyPan",
             "cin",
             "signatoryName",
             "signatoryDesignation",
             "billingAddress",
+            "billingEmail",
+            "user",
             "metrics",
             "recentOrders",
             "reports",
             "adminHistory",
         )
+
+    def _extra_socials(self, obj: Brand) -> dict[str, Any]:
+        return obj.social_links if isinstance(obj.social_links, dict) else {}
+
+    def get_twitter(self, obj: Brand) -> str:
+        return str(self._extra_socials(obj).get("twitter") or "")
+
+    def get_youtube(self, obj: Brand) -> str:
+        return str(self._extra_socials(obj).get("youtube") or "")
+
+    def get_facebook(self, obj: Brand) -> str:
+        return str(self._extra_socials(obj).get("facebook") or "")
+
+    def get_socials(self, obj: Brand) -> dict[str, Any]:
+        combined = {k: v for k, v in self._extra_socials(obj).items() if v}
+        if obj.instagram:
+            combined["instagram"] = obj.instagram
+        if obj.linkedin:
+            combined["linkedin"] = obj.linkedin
+        return combined
+
+    def get_socialLinks(self, obj: Brand) -> dict[str, Any]:  # noqa: N802
+        return self.get_socials(obj)
+
+    def get_billingEmail(self, obj: Brand) -> str:  # noqa: N802
+        if isinstance(obj.billing_address, dict):
+            return obj.billing_address.get("email") or obj.email or getattr(obj.owner, "email", "") or ""
+        return obj.email or getattr(obj.owner, "email", "") or ""
+
+    def get_user(self, obj: Brand) -> dict[str, Any] | None:
+        return serialize_admin_user_summary(obj.owner)
 
     def get_metrics(self, obj: Brand) -> dict[str, Any]:
         from apps.orders.models import Order, OrderStatus

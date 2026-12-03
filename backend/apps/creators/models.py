@@ -54,6 +54,8 @@ class Creator(BaseModel):
     avatar_url = models.URLField(max_length=500, blank=True)
     dob = models.DateField(null=True, blank=True)
     gender = models.CharField(max_length=40, blank=True)
+    phone = models.CharField(max_length=16, blank=True, default="")
+    portfolio = models.JSONField(default=list, blank=True)
     social_media_links = models.JSONField(default=dict, blank=True)
     social_accounts = models.JSONField(default=list, blank=True)
     # {platform: {followersCount, engagementRate, avgViews}} entered by the creator; handles live in

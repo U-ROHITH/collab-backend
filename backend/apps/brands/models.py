@@ -10,6 +10,7 @@ GSTIN_REGEX = r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$"
 class Brand(BaseModel):
     owner = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="brand")
     name = models.CharField(max_length=120)
+    about = models.TextField(max_length=2000, blank=True, default="")
     website = models.URLField(max_length=300, blank=True)
     industry = models.CharField(max_length=80, blank=True)
     logo_url = models.URLField(max_length=500, blank=True)
@@ -17,6 +18,12 @@ class Brand(BaseModel):
     gstin = models.CharField(max_length=15, blank=True)
     state_code = models.CharField(max_length=2, blank=True)  # for CGST/SGST vs IGST
     billing_address = models.JSONField(default=dict, blank=True)
+    contact_name = models.CharField(max_length=120, blank=True, default="")
+    phone = models.CharField(max_length=16, blank=True, default="")
+    email = models.EmailField(blank=True, default="")
+    instagram = models.CharField(max_length=300, blank=True, default="")
+    linkedin = models.CharField(max_length=300, blank=True, default="")
+    social_links = models.JSONField(default=dict, blank=True)
 
     company_pan = models.CharField(max_length=10, blank=True)
     cin = models.CharField(max_length=21, blank=True)
