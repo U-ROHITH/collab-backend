@@ -62,6 +62,10 @@ class UploadOutput(serializers.ModelSerializer):
         return obj.size_bytes or obj.declared_size
 
     def get_url(self, obj: Upload) -> str | None:
+        if obj.kind in (UploadKind.AVATAR, UploadKind.BRAND_LOGO) and obj.public_url:
+            from apps.core.media import sign_media_url
+
+            return sign_media_url(obj.public_url)
         return obj.public_url or None  # private files: use the download-url endpoint
 
     def get_fileName(self, obj: Upload) -> str | None:  # noqa: N802

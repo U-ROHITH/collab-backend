@@ -3,6 +3,7 @@ from typing import Any
 
 from rest_framework import serializers
 
+from apps.core.media import sign_media_url
 from apps.core.serializers import StrictSerializer
 from apps.kyc.models import VerificationRequest
 
@@ -264,7 +265,7 @@ class AdminVerificationDetailOutput(serializers.ModelSerializer):
                 "dob": c.dob.isoformat() if c.dob else None,
                 "gender": c.gender,
                 "location": c.location,
-                "avatarUrl": c.avatar_url or None,
+                "avatarUrl": sign_media_url(c.avatar_url),
             }
         from apps.brands.models import Brand
 
@@ -284,7 +285,7 @@ class AdminVerificationDetailOutput(serializers.ModelSerializer):
             "signatoryDesignation": b.signatory_designation or None,
             "billingEmail": (b.billing_address or {}).get("email") if isinstance(b.billing_address, dict) else None,
             "website": b.website or None,
-            "logoUrl": b.logo_url or None,
+            "logoUrl": sign_media_url(b.logo_url),
         }
 
     def get_kyc(self, obj: VerificationRequest) -> dict[str, Any]:

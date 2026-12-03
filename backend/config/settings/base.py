@@ -153,6 +153,12 @@ SUPABASE_SERVICE_ROLE_KEY = env("SUPABASE_SERVICE_ROLE_KEY", default="")
 STORAGE_PUBLIC_BUCKET = env("STORAGE_PUBLIC_BUCKET", default="public-media")
 STORAGE_PRIVATE_BUCKET = env("STORAGE_PRIVATE_BUCKET", default="private")
 GALLERY_MAX_ITEMS = 12
+PUBLIC_API_BASE_URL = env(
+    "PUBLIC_API_BASE_URL",
+    default=(f"https://{_render_hostname}" if _render_hostname else ""),
+).rstrip("/")
+MEDIA_SIGNED_URL_TTL_SECONDS = env.int("MEDIA_SIGNED_URL_TTL_SECONDS", default=3600)
+MEDIA_SIGNING_KEY = env("MEDIA_SIGNING_KEY", default="")
 
 # --- CORS -----------------------------------------------------------------------------------
 CORS_ALLOWED_ORIGINS = env.list(

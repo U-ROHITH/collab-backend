@@ -208,25 +208,31 @@ def test_brand_sees_pending_creator_with_conversation(
     assert data["image"] == avatar_url
 
 
-def test_party_helpers_include_all_avatar_aliases(creator: APIClient, brand: APIClient) -> None:
+def test_party_helpers_include_all_avatar_aliases(creator: APIClient, brand: APIClient, anon: APIClient) -> None:
     c = creator.user.creator
     c.avatar_url = "https://cdn.example.com/creator-pic.webp"
     c.save()
 
     cp = creator_public(c)
-    assert cp["avatarUrl"] == "https://cdn.example.com/creator-pic.webp"
-    assert cp["avatar_url"] == "https://cdn.example.com/creator-pic.webp"
-    assert cp["avatar"] == "https://cdn.example.com/creator-pic.webp"
-    assert cp["image"] == "https://cdn.example.com/creator-pic.webp"
+    assert cp["avatarUrl"] and "/v1/media/signed/?" in cp["avatarUrl"]
+    assert "exp=" in cp["avatarUrl"] and "sig=" in cp["avatarUrl"]
+    assert cp["avatar_url"] == cp["avatarUrl"]
+    assert cp["avatar"] == cp["avatarUrl"]
+    assert cp["image"] == cp["avatarUrl"]
+    c_redirect = anon.get(cp["avatarUrl"])
+    assert c_redirect.status_code == 302 and c_redirect["Location"] == "https://cdn.example.com/creator-pic.webp"
 
     b = brand.user.brand
     b.logo_url = "https://cdn.example.com/brand-logo.webp"
     b.save()
 
     bp = brand_public(b)
-    assert bp["logoUrl"] == "https://cdn.example.com/brand-logo.webp"
-    assert bp["logo_url"] == "https://cdn.example.com/brand-logo.webp"
-    assert bp["avatarUrl"] == "https://cdn.example.com/brand-logo.webp"
-    assert bp["avatar_url"] == "https://cdn.example.com/brand-logo.webp"
-    assert bp["avatar"] == "https://cdn.example.com/brand-logo.webp"
-    assert bp["image"] == "https://cdn.example.com/brand-logo.webp"
+    assert bp["logoUrl"] and "/v1/media/signed/?" in bp["logoUrl"]
+    assert "exp=" in bp["logoUrl"] and "sig=" in bp["logoUrl"]
+    assert bp["logo_url"] == bp["logoUrl"]
+    assert bp["avatarUrl"] == bp["logoUrl"]
+    assert bp["avatar_url"] == bp["logoUrl"]
+    assert bp["avatar"] == bp["logoUrl"]
+    assert bp["image"] == bp["logoUrl"]
+    b_redirect = anon.get(bp["logoUrl"])
+    assert b_redirect.status_code == 302 and b_redirect["Location"] == "https://cdn.example.com/brand-logo.webp"

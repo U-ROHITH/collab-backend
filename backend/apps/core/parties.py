@@ -6,18 +6,20 @@ never included here (contact stays on-platform; see docs/03-security.md).
 
 from typing import Any
 
+from apps.core.media import sign_media_url
 from apps.creators.models import replies_within_label
 
 
 def creator_public(c: Any) -> dict[str, Any]:
+    avatar_url = sign_media_url(c.avatar_url)
     return {
         "id": str(c.id),
         "slug": c.slug,
         "displayName": c.display_name,
-        "avatarUrl": c.avatar_url or None,
-        "avatar_url": c.avatar_url or None,
-        "avatar": c.avatar_url or None,
-        "image": c.avatar_url or None,
+        "avatarUrl": avatar_url,
+        "avatar_url": avatar_url,
+        "avatar": avatar_url,
+        "image": avatar_url,
         "bio": c.bio,
         "categories": list(c.categories or []),
         "location": c.location,
@@ -32,15 +34,16 @@ def creator_public(c: Any) -> dict[str, Any]:
 
 def brand_public(b: Any) -> dict[str, Any]:
     city = (b.billing_address or {}).get("city", "") if isinstance(b.billing_address, dict) else ""
+    logo_url = sign_media_url(b.logo_url)
     return {
         "id": str(b.id),
         "name": b.name,
-        "logoUrl": b.logo_url or None,
-        "logo_url": b.logo_url or None,
-        "avatarUrl": b.logo_url or None,
-        "avatar_url": b.logo_url or None,
-        "avatar": b.logo_url or None,
-        "image": b.logo_url or None,
+        "logoUrl": logo_url,
+        "logo_url": logo_url,
+        "avatarUrl": logo_url,
+        "avatar_url": logo_url,
+        "avatar": logo_url,
+        "image": logo_url,
         "industry": b.industry,
         "website": b.website or None,
         "city": city,

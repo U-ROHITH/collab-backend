@@ -11,7 +11,12 @@ from apps.kyc.admin_serializers import AdminAuditOutput
 class AdminCampaignListBrandOutput(serializers.Serializer):
     id = serializers.UUIDField()
     name = serializers.CharField()
-    logoUrl = serializers.CharField(source="logo_url", allow_null=True)  # noqa: N815
+    logoUrl = serializers.SerializerMethodField()  # noqa: N815
+
+    def get_logoUrl(self, obj: Any) -> str | None:  # noqa: N802
+        from apps.core.media import sign_media_url
+
+        return sign_media_url(getattr(obj, "logo_url", None))
 
 
 class AdminCampaignBrandOutput(serializers.Serializer):
@@ -20,7 +25,12 @@ class AdminCampaignBrandOutput(serializers.Serializer):
     legalName = serializers.CharField(source="legal_name", allow_blank=True, default="")  # noqa: N815
     gstin = serializers.CharField(allow_blank=True, default="")
     regVerified = serializers.BooleanField(source="reg_verified", default=False)  # noqa: N815
-    logoUrl = serializers.CharField(source="logo_url", allow_null=True)  # noqa: N815
+    logoUrl = serializers.SerializerMethodField()  # noqa: N815
+
+    def get_logoUrl(self, obj: Any) -> str | None:  # noqa: N802
+        from apps.core.media import sign_media_url
+
+        return sign_media_url(getattr(obj, "logo_url", None))
 
 
 class AdminCampaignListOutput(serializers.ModelSerializer):

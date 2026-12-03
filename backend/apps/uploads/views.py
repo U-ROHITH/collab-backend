@@ -1,13 +1,18 @@
 from uuid import UUID
 
+from django.http import HttpResponse, HttpResponseRedirect
 from drf_spectacular.utils import extend_schema
 from rest_framework import status
+from rest_framework.permissions import AllowAny
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.core.exceptions import BadRequest, Forbidden
+from apps.core.media import MediaSignatureError, verify_signed_media
 from apps.identity.permissions import IsAdminUser, IsBrandOrCreator, IsCreator
-from apps.uploads import services
+from apps.uploads import services, storage
+from apps.uploads.models import Upload, UploadStatus
 from apps.uploads.serializers import DownloadUrlOutput, UploadCreatedOutput, UploadCreateInput, UploadOutput
 
 
@@ -64,3 +69,39 @@ class GalleryItemView(APIView):
     def delete(self, request: Request, media_id: UUID) -> Response:
         services.delete_gallery_item(user=request.user, media_id=media_id)
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class SignedMediaView(APIView):
+    """Validate HMAC signature + expiration timestamp and redirect to a short-lived file URL."""
+
+    authentication_classes: list = []
+    permission_classes = [AllowAny]
+
+    @extend_schema(responses={302: None})
+    def get(self, request: Request) -> HttpResponse:
+        try:
+            target, remaining = verify_signed_media(
+                encoded_target=request.query_params.get("u", ""),
+                exp_raw=request.query_params.get("exp", ""),
+                sig=request.query_params.get("sig", ""),
+            )
+        except MediaSignatureError as exc:
+            if exc.status_code == 400:
+                raise BadRequest(exc.message, code=exc.code) from None
+            raise Forbidden(exc.message, code=exc.code) from None
+
+        redirect_url = target
+        upload = (
+            Upload.objects.filter(public_url=target, status=UploadStatus.READY)
+            .only("bucket", "storage_key")
+            .first()
+        )
+        if upload and upload.bucket and upload.storage_key:
+            try:
+                redirect_url = storage.signed_download_url(upload.bucket, upload.storage_key, remaining)
+            except storage.StorageError:
+                redirect_url = target
+
+        resp = HttpResponseRedirect(redirect_url)
+        resp["Cache-Control"] = "private, no-store"
+        return resp

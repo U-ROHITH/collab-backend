@@ -226,6 +226,10 @@ def download_url(*, user: User, upload_id: UUID) -> dict[str, Any]:
         )
 
     if upload.public_url:
+        if upload.kind in (UploadKind.AVATAR, UploadKind.BRAND_LOGO):
+            from apps.core.media import media_ttl_seconds, sign_media_url
+
+            return {"url": sign_media_url(upload.public_url), "expiresIn": media_ttl_seconds()}
         return {"url": upload.public_url, "expiresIn": None}
     try:
         url = storage.signed_download_url(upload.bucket, upload.storage_key, SIGNED_DOWNLOAD_TTL)

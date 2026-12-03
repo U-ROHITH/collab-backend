@@ -6,6 +6,7 @@ from django.core.validators import URLValidator
 from rest_framework import serializers
 
 from apps.brands.models import Brand, BrandList, CartItem
+from apps.core.media import sign_media_url
 from apps.core.serializers import StrictSerializer, UsageRightsSerializer
 from apps.creators.serializers import CreatorCardOutput, PackageOutput
 
@@ -15,12 +16,15 @@ _CIN = re.compile(r"^[LU][0-9]{5}[A-Z]{2}[0-9]{4}[A-Z]{3}[0-9]{6}$")
 
 class BrandBriefSerializer(serializers.ModelSerializer):
     userId = serializers.UUIDField(source="owner_id", read_only=True)  # noqa: N815
-    logoUrl = serializers.CharField(source="logo_url", read_only=True, allow_blank=True)  # noqa: N815
+    logoUrl = serializers.SerializerMethodField()  # noqa: N815
     accountStatus = serializers.CharField(source="owner.status", read_only=True)  # noqa: N815
 
     class Meta:
         model = Brand
         fields = ("id", "userId", "name", "logoUrl", "accountStatus")
+
+    def get_logoUrl(self, obj: Brand) -> str | None:  # noqa: N802
+        return sign_media_url(obj.logo_url)
 
 
 class BrandOutput(serializers.ModelSerializer):
@@ -82,7 +86,7 @@ class BrandOutput(serializers.ModelSerializer):
         return f"XXXXXX{obj.company_pan[-4:]}"
 
     def get_logo(self, obj: Brand) -> str | None:
-        return obj.logo_url or None
+        return sign_media_url(obj.logo_url)
 
     def get_billingAddress(self, obj: Brand) -> Any:  # noqa: N802
         if isinstance(obj.billing_address, dict) and "raw" in obj.billing_address:
@@ -204,13 +208,14 @@ class CartItemOutput(serializers.ModelSerializer):
 
     def get_creator(self, obj: CartItem) -> dict[str, Any]:
         c = obj.package.creator
+        avatar_url = sign_media_url(c.avatar_url)
         return {
             "id": str(c.id),
             "displayName": c.display_name,
-            "avatarUrl": c.avatar_url or None,
-            "avatar_url": c.avatar_url or None,
-            "avatar": c.avatar_url or None,
-            "image": c.avatar_url or None,
+            "avatarUrl": avatar_url,
+            "avatar_url": avatar_url,
+            "avatar": avatar_url,
+            "image": avatar_url,
         }
 
 

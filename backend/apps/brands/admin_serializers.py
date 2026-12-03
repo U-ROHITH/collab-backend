@@ -14,7 +14,7 @@ class AdminBrandListOutput(serializers.ModelSerializer):
     email = serializers.SerializerMethodField()
     phone = serializers.SerializerMethodField()
     legalName = serializers.CharField(source="legal_name", allow_blank=True)  # noqa: N815
-    logoUrl = serializers.CharField(source="logo_url", allow_null=True)  # noqa: N815
+    logoUrl = serializers.SerializerMethodField()  # noqa: N815
     regVerified = serializers.BooleanField(source="reg_verified")  # noqa: N815
     kycStatus = serializers.SerializerMethodField()  # noqa: N815
     status = serializers.SerializerMethodField()
@@ -48,6 +48,11 @@ class AdminBrandListOutput(serializers.ModelSerializer):
             "reportsCount",
             "createdAt",
         )
+
+    def get_logoUrl(self, obj: Brand) -> str | None:  # noqa: N802
+        from apps.core.media import sign_media_url
+
+        return sign_media_url(obj.logo_url)
 
     def get_email(self, obj: Brand) -> str | None:
         return obj.owner.email if obj.owner else None

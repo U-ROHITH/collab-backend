@@ -7,6 +7,7 @@ from drf_spectacular.extensions import OpenApiSerializerFieldExtension
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
+from apps.core.media import sign_media_url
 from apps.core.serializers import MoneyField, StrictSerializer
 from apps.creators.models import Creator, CreatorPackage, Platform, RepliesWithin, replies_within_label
 
@@ -308,7 +309,7 @@ class CreatorCardOutput(serializers.ModelSerializer):
     # ── helpers ──────────────────────────────────────────────────────────────
 
     def get_photo(self, obj: Creator) -> str | None:
-        return obj.avatar_url or None
+        return sign_media_url(obj.avatar_url)
 
     def _social(self, obj: Creator) -> dict:
         return obj.social_media_links if isinstance(obj.social_media_links, dict) else {}

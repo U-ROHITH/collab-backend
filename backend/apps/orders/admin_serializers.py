@@ -93,19 +93,23 @@ class AdminOrderListOutput(serializers.ModelSerializer):
         )
 
     def get_brand(self, obj: Order) -> dict[str, Any]:
+        from apps.core.media import sign_media_url
+
         return {
             "id": str(obj.brand_id),
             "name": obj.brand.name if obj.brand else "",
             "email": obj.brand.owner.email if (obj.brand and obj.brand.owner) else "",
-            "avatarUrl": getattr(obj.brand, "logo_url", None),
+            "avatarUrl": sign_media_url(getattr(obj.brand, "logo_url", None)),
         }
 
     def get_creator(self, obj: Order) -> dict[str, Any]:
+        from apps.core.media import sign_media_url
+
         return {
             "id": str(obj.creator_id),
             "name": obj.creator.display_name if obj.creator else "",
             "email": obj.creator.user.email if (obj.creator and obj.creator.user) else "",
-            "avatarUrl": getattr(obj.creator, "avatar_url", None),
+            "avatarUrl": sign_media_url(getattr(obj.creator, "avatar_url", None)),
         }
 
 

@@ -71,8 +71,10 @@ class MeOutput(serializers.ModelSerializer):
         )
 
     def get_picture(self, obj: User) -> str | None:
+        from apps.core.media import sign_media_url
+
         creator, brand = getattr(obj, "creator", None), getattr(obj, "brand", None)
-        return (creator and creator.avatar_url) or (brand and brand.logo_url) or None
+        return sign_media_url((creator and creator.avatar_url) or (brand and brand.logo_url) or None)
 
     def get_hasPassword(self, obj: User) -> bool:  # noqa: N802
         """False for accounts created with a code or Google that never set a password."""

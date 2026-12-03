@@ -76,7 +76,8 @@ def test_campaign_brand_exposed_to_creator_and_public(brand_owner: User, creator
     assert brand_data["id"] == str(brand.id)
     assert brand_data["userId"] == str(brand_owner.id)
     assert brand_data["name"] == "Test Brand Co"
-    assert brand_data["logoUrl"] == "https://test.com/logo.png"
+    assert brand_data["logoUrl"] and "/v1/media/signed/?" in brand_data["logoUrl"]
+    assert creator_client.get(brand_data["logoUrl"])["Location"] == "https://test.com/logo.png"
     assert brand_data["accountStatus"] == "active"
 
     # 2. Public / Guest request
