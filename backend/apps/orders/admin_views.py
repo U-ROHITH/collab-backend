@@ -626,6 +626,9 @@ class AdminOrderMarkPaidView(APIView):
         inp = AdminOrderMarkPaidInput(data=request.data or {})
         inp.is_valid(raise_exception=True)
         v = inp.validated_data
+        raw_data = request.data if isinstance(request.data, dict) else {}
+        if "utr" in raw_data and not (v.get("utr") or "").strip():
+            raise ValidationError({"utr": ["UTR cannot be blank."]})
         payment_ref = (
             (v.get("utr") or v.get("paymentReference") or v.get("reference") or "").strip()
             or f"manual_pay_{uuid.uuid4().hex[:16]}"
@@ -650,7 +653,12 @@ class AdminOrderMarkPaidView(APIView):
                     code="INVALID_STATUS",
                 )
 
-            paid_amount_paise = amount_paise_input if amount_paise_input is not None else order.brand_total_paise
+            if amount_paise_input is not None:
+                paid_amount_paise = amount_paise_input
+            elif reported_amount is not None:
+                paid_amount_paise = int((reported_amount * 100).to_integral_value())
+            else:
+                paid_amount_paise = order.brand_total_paise
 
             order = system_event(
                 order_id=order.id,

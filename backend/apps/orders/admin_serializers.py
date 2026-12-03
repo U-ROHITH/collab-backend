@@ -3,10 +3,11 @@ from typing import Any
 from django.utils import timezone
 from rest_framework import serializers
 
-from apps.core.serializers import StrictSerializer
+from apps.core.serializers import StrictSerializer, normalize_utr
 from apps.kyc.admin_serializers import AdminAuditOutput
-from apps.money.serializers import PaymentReceiptOutput
+from apps.money.serializers import PaymentReceiptOutput, extract_creator_upi
 from apps.orders.models import Dispute, Order, Review
+from apps.orders.serializers import get_order_status_label
 
 
 class AdminReviewOutput(serializers.ModelSerializer):
@@ -49,6 +50,7 @@ class AdminReviewActionResult(serializers.Serializer):
 
 
 class AdminOrderListOutput(serializers.ModelSerializer):
+    statusLabel = serializers.SerializerMethodField()  # noqa: N815
     brand = serializers.SerializerMethodField()
     creator = serializers.SerializerMethodField()
     subtotalPaise = serializers.IntegerField(source="subtotal_paise")  # noqa: N815
@@ -74,6 +76,7 @@ class AdminOrderListOutput(serializers.ModelSerializer):
             "deliverables",
             "brief",
             "status",
+            "statusLabel",
             "brand",
             "creator",
             "subtotalPaise",
@@ -101,6 +104,9 @@ class AdminOrderListOutput(serializers.ModelSerializer):
             "email": obj.brand.owner.email if (obj.brand and obj.brand.owner) else "",
             "avatarUrl": sign_media_url(getattr(obj.brand, "logo_url", None)),
         }
+
+    def get_statusLabel(self, obj: Order) -> str:  # noqa: N802
+        return get_order_status_label(obj.status)
 
     def get_creator(self, obj: Order) -> dict[str, Any]:
         from apps.core.media import sign_media_url
@@ -159,14 +165,26 @@ class AdminOrderDetailOutput(AdminOrderListOutput):
         from apps.money.models import WithdrawalRequest
 
         w = (
-            WithdrawalRequest.objects.filter(creator=obj.creator)
+            WithdrawalRequest.objects.select_related("creator", "creator__user", "creator__user__kyc")
+            .filter(creator=obj.creator, payout_details__orderId=str(obj.id))
             .order_by("-created_at")
             .first()
         )
+        if w is None:
+            w = (
+                WithdrawalRequest.objects.select_related("creator", "creator__user", "creator__user__kyc")
+                .filter(creator=obj.creator)
+                .order_by("-created_at")
+                .first()
+            )
+        details = w.payout_details if (w and isinstance(w.payout_details, dict)) else {}
+        creator_upi = extract_creator_upi(w) if w else (getattr(obj.creator, "upi_id", "") or None)
         return {
             "status": w.status if w else ("processing" if obj.released_at else "pending"),
             "amountPaise": obj.creator_payout_paise,
-            "payoutMethod": w.payout_method if w else "bank_transfer",
+            "payoutMethod": w.payout_method if w else "upi",
+            "upiId": creator_upi,
+            "utr": details.get("utr") or details.get("reference") or None,
             "processedAt": w.processed_at if w else obj.released_at,
         }
 
@@ -213,12 +231,17 @@ class AdminEscrowActionResult(serializers.Serializer):
 class AdminOrderMarkPaidInput(StrictSerializer):
     paymentReference = serializers.CharField(required=False, allow_blank=True, max_length=120, default="")  # noqa: N815
     reference = serializers.CharField(required=False, allow_blank=True, max_length=120, default="")
-    utr = serializers.CharField(required=False, allow_blank=True, max_length=120, default="")
+    utr = serializers.CharField(required=False, allow_blank=True, max_length=64, default="")
     method = serializers.CharField(required=False, allow_blank=True, max_length=40, default="")
     amount = serializers.DecimalField(max_digits=12, decimal_places=2, required=False, allow_null=True, min_value=1)
     amountPaise = serializers.IntegerField(required=False, allow_null=True, min_value=1)  # noqa: N815
     note = serializers.CharField(required=False, allow_blank=True, max_length=1000, default="")
     reason = serializers.CharField(required=False, allow_blank=True, max_length=500, default="")
+
+    def validate_utr(self, value: str) -> str:
+        if not value or not value.strip():
+            return ""
+        return normalize_utr(value)
 
 
 class AdminOrderMarkPaidResult(serializers.Serializer):

@@ -13,8 +13,10 @@ from apps.creators.views import _my_creator
 from apps.identity.permissions import IsBrand, IsCreator
 from apps.kyc.services import require_verified as require_kyc
 from apps.money import services
+from apps.money.models import WithdrawalRequest
 from apps.money.serializers import (
     CheckoutSessionOutput,
+    CreatorPayoutSummaryOutput,
     CreatorWalletOutput,
     PaymentCheckoutInput,
     PaymentReceiptOutput,
@@ -173,6 +175,14 @@ class PaymentVerifyView(APIView):
         return Response(PaymentReceiptOutput(receipt).data)
 
 
+def _creator_payouts(creator):  # type: ignore[no-untyped-def]
+    return (
+        WithdrawalRequest.objects.select_related("creator", "creator__user", "creator__user__kyc")
+        .filter(creator=creator)
+        .order_by("-created_at")[:50]
+    )
+
+
 class CreatorWalletView(APIView):
     permission_classes = [IsCreator]
     throttle_scope = "user"
@@ -193,9 +203,48 @@ class CreatorWalletView(APIView):
         )
 
 
+class CreatorPayoutOverviewView(APIView):
+    permission_classes = [IsCreator]
+    throttle_scope = "user"
+
+    @extend_schema(responses=CreatorPayoutSummaryOutput)
+    def get(self, request: Request) -> Response:
+        creator = _my_creator(request)
+        wallet, pending_paise = services.get_or_sync_wallet(creator)
+        transactions = wallet.transactions.all()[:50]
+        return Response(
+            CreatorPayoutSummaryOutput(
+                {
+                    "creator": creator,
+                    "wallet": wallet,
+                    "pending_paise": pending_paise,
+                    "transactions": transactions,
+                    "payouts": _creator_payouts(creator),
+                }
+            ).data
+        )
+
+
+class CreatorPayoutListView(APIView):
+    """List creator's own payouts/withdrawals including UPI ID and UTR."""
+
+    permission_classes = [IsCreator]
+    throttle_scope = "user"
+
+    @extend_schema(responses=WithdrawalOutput(many=True))
+    def get(self, request: Request) -> Response:
+        creator = _my_creator(request)
+        return Response(WithdrawalOutput(_creator_payouts(creator), many=True).data)
+
+
 class WithdrawalRequestView(APIView):
     permission_classes = [IsCreator]
     throttle_scope = "writes"
+
+    @extend_schema(responses=WithdrawalOutput(many=True))
+    def get(self, request: Request) -> Response:
+        creator = _my_creator(request)
+        return Response(WithdrawalOutput(_creator_payouts(creator), many=True).data)
 
     @extend_schema(request=WithdrawalInput, responses={201: WithdrawalOutput})
     def post(self, request: Request) -> Response:

@@ -11,6 +11,7 @@ from rest_framework.views import APIView
 
 from apps.core.exceptions import NotFound
 from apps.creators.selectors import get_public_creator
+from apps.creators.serializers import money
 from apps.identity.permissions import IsBrand, IsBrandOrCreator, IsCreator
 from apps.orders import services
 from apps.orders.models import Review
@@ -24,6 +25,8 @@ from apps.orders.serializers import (
     FeedbackInput,
     OrderListParams,
     OrderOutput,
+    PaymentClaimInput,
+    PaymentClaimOutput,
     ReasonInput,
     ReviewInput,
     ReviewOutput,
@@ -114,6 +117,35 @@ class ApproveView(APIView):
     @extend_schema(request=None, responses=OrderOutput)
     def post(self, request: Request, order_id: UUID) -> Response:
         return Response(_out(services.approve(actor=request.user, order_id=order_id), request))
+
+
+class PaymentClaimView(APIView):
+    """Brand submits a manual UPI payment claim (UTR + amount), opening a payments support ticket."""
+
+    permission_classes = [IsBrand]
+    throttle_scope = "writes"
+
+    @extend_schema(request=PaymentClaimInput, responses={201: PaymentClaimOutput})
+    def post(self, request: Request, order_id: UUID) -> Response:
+        data = PaymentClaimInput(data=request.data)
+        data.is_valid(raise_exception=True)
+        v = data.validated_data
+        order, ticket = services.submit_payment_claim(
+            actor=request.user,
+            order_id=order_id,
+            utr=v["utr"],
+            amount_paise=v["amount"],
+        )
+        from apps.support.serializers import SupportTicketDetailOutput
+
+        payload = {
+            "ticket": SupportTicketDetailOutput(ticket, context={"request": request}).data,
+            "orderId": str(order.id),
+            "orderStatus": order.status,
+            "utr": v["utr"],
+            "amount": money(v["amount"]),
+        }
+        return Response(payload, status=status.HTTP_201_CREATED)
 
 
 class CancelView(APIView):

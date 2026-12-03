@@ -1,36 +1,10 @@
 
-import logging
-
 from rest_framework import serializers
 
-from apps.core import crypto
-from apps.core.serializers import StrictSerializer
+from apps.core.serializers import StrictSerializer, normalize_utr
 from apps.kyc.admin_serializers import AdminAuditOutput
 from apps.money.models import WithdrawalRequest
-
-logger = logging.getLogger(__name__)
-
-
-def extract_creator_upi(obj: WithdrawalRequest) -> str | None:
-    """Resolve creator's UPI ID from payout_details, Creator.upi_id, or KycProfile."""
-    details = obj.payout_details if isinstance(obj.payout_details, dict) else {}
-    vpa = details.get("upiId") or details.get("upi_id") or details.get("vpa")
-    if vpa:
-        return str(vpa).strip() or None
-    creator = getattr(obj, "creator", None)
-    if creator and getattr(creator, "upi_id", ""):
-        return creator.upi_id.strip() or None
-    user = getattr(creator, "user", None) if creator else None
-    kyc = getattr(user, "kyc", None) if user else None
-    if kyc:
-        if getattr(kyc, "upi_id_ciphertext", ""):
-            try:
-                return crypto.decrypt(kyc.upi_id_ciphertext, context=f"kyc.upi:{kyc.user_id}").strip() or None
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("Unable to decrypt KYC UPI for withdrawal %s: %s", obj.pk, exc)
-        if getattr(kyc, "upi_id_masked", ""):
-            return kyc.upi_id_masked
-    return None
+from apps.money.serializers import extract_creator_upi
 
 
 class AdminPlatformRulesOutput(serializers.Serializer):
@@ -67,7 +41,9 @@ class AdminPayoutOutput(serializers.ModelSerializer):
     rejectionReason = serializers.CharField(source="rejection_reason", allow_blank=True)  # noqa: N815
     payoutMethod = serializers.SerializerMethodField()  # noqa: N815
     upiId = serializers.SerializerMethodField()  # noqa: N815
+    utr = serializers.SerializerMethodField()
     reference = serializers.SerializerMethodField()
+    orderId = serializers.SerializerMethodField()  # noqa: N815
     createdAt = serializers.DateTimeField(source="created_at")  # noqa: N815
     processedAt = serializers.DateTimeField(source="processed_at", allow_null=True)  # noqa: N815
 
@@ -82,7 +58,9 @@ class AdminPayoutOutput(serializers.ModelSerializer):
             "currency",
             "payoutMethod",
             "upiId",
+            "utr",
             "reference",
+            "orderId",
             "status",
             "rejectionReason",
             "createdAt",
@@ -92,9 +70,16 @@ class AdminPayoutOutput(serializers.ModelSerializer):
     def get_upiId(self, obj: WithdrawalRequest) -> str | None:  # noqa: N802
         return extract_creator_upi(obj)
 
-    def get_reference(self, obj: WithdrawalRequest) -> str | None:
+    def get_utr(self, obj: WithdrawalRequest) -> str | None:
         details = obj.payout_details if isinstance(obj.payout_details, dict) else {}
-        return details.get("reference") or details.get("utr") or None
+        return details.get("utr") or details.get("reference") or None
+
+    def get_reference(self, obj: WithdrawalRequest) -> str | None:
+        return self.get_utr(obj)
+
+    def get_orderId(self, obj: WithdrawalRequest) -> str | None:  # noqa: N802
+        details = obj.payout_details if isinstance(obj.payout_details, dict) else {}
+        return details.get("orderId") or None
 
     def get_payoutMethod(self, obj: WithdrawalRequest) -> str:  # noqa: N802
         details = obj.payout_details if isinstance(obj.payout_details, dict) else {}
@@ -113,8 +98,13 @@ class AdminPayoutOutput(serializers.ModelSerializer):
 
 class AdminPayoutMarkSentInput(StrictSerializer):
     reference = serializers.CharField(required=False, allow_blank=True, max_length=120, default="")
-    utr = serializers.CharField(required=False, allow_blank=True, max_length=120, default="")
+    utr = serializers.CharField(required=False, allow_blank=True, max_length=64, default="")
     note = serializers.CharField(required=False, allow_blank=True, max_length=1000, default="")
+
+    def validate_utr(self, value: str) -> str:
+        if not value or not value.strip():
+            return ""
+        return normalize_utr(value)
 
 
 class AdminPayoutMarkSentResult(serializers.Serializer):

@@ -4,13 +4,33 @@ from rest_framework import serializers
 
 from apps.core.dates import LocalDateField
 from apps.core.parties import brand_public, creator_public
-from apps.core.serializers import HttpsURLField, StrictSerializer
+from apps.core.serializers import HttpsURLField, MoneyField, StrictSerializer, normalize_utr
 from apps.creators.serializers import money
 from apps.orders import state_machine
 from apps.orders.models import Deliverable, Dispute, Order, OrderStatus, Review
+from apps.support.serializers import SupportTicketDetailOutput
+
+ORDER_STATUS_LABELS: dict[str, str] = {
+    OrderStatus.AWAITING_PAYMENT: "Awaiting payment",
+    OrderStatus.FUNDED: "In escrow",
+    OrderStatus.DRAFT_SUBMITTED: "Draft submitted",
+    OrderStatus.REVISION_REQUESTED: "Revision requested",
+    OrderStatus.APPROVED: "approved, payout pending",
+    OrderStatus.COMPLETED: "Completed",
+    OrderStatus.CANCELLED: "Cancelled",
+    OrderStatus.REFUND_PENDING: "Refund pending",
+    OrderStatus.REFUNDED: "Refunded",
+    OrderStatus.DISPUTED: "Disputed",
+}
+
+
+def get_order_status_label(status_value: str) -> str:
+    """Human-readable label for an OrderStatus, preserving 'approved, payout pending'."""
+    return ORDER_STATUS_LABELS.get(status_value, status_value)
 
 
 class OrderOutput(serializers.ModelSerializer):
+    statusLabel = serializers.SerializerMethodField()  # noqa: N815
     brand = serializers.SerializerMethodField()
     creator = serializers.SerializerMethodField()
     amounts = serializers.SerializerMethodField()
@@ -33,6 +53,7 @@ class OrderOutput(serializers.ModelSerializer):
         fields = (
             "id",
             "status",
+            "statusLabel",
             "version",
             "title",
             "deliverables",
@@ -54,6 +75,9 @@ class OrderOutput(serializers.ModelSerializer):
             "cancelReason",
             "review",
         )
+
+    def get_statusLabel(self, obj: Order) -> str:  # noqa: N802
+        return get_order_status_label(obj.status)
 
     def get_brand(self, obj: Order) -> dict[str, Any]:
         return brand_public(obj.brand)
@@ -217,3 +241,26 @@ class DisputeDetailOutput(serializers.ModelSerializer):
             "resolvedAt",
             "createdAt",
         )
+
+
+class PaymentClaimInput(StrictSerializer):
+    utr = serializers.CharField(max_length=64)
+    amount = MoneyField()
+
+    def to_internal_value(self, data: Any) -> Any:
+        if isinstance(data, dict) and "amount" in data:
+            raw_amt = data["amount"]
+            if isinstance(raw_amt, (bool, float)) or (isinstance(raw_amt, str) and "." in raw_amt):
+                raise serializers.ValidationError({"amount": ["Enter a whole number in paise."]})
+        return super().to_internal_value(data)
+
+    def validate_utr(self, value: str) -> str:
+        return normalize_utr(value)
+
+
+class PaymentClaimOutput(serializers.Serializer):
+    ticket = SupportTicketDetailOutput()
+    orderId = serializers.UUIDField()  # noqa: N815
+    orderStatus = serializers.CharField()  # noqa: N815
+    utr = serializers.CharField()
+    amount = serializers.DictField()

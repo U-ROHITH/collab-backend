@@ -144,11 +144,61 @@ def request_revision(*, actor: User, order_id: UUID, feedback: str) -> Order:
 
 
 def approve(*, actor: User, order_id: UUID) -> Order:
+    from apps.money.models import CreatorWallet, WithdrawalRequest
+
     with transaction.atomic():
         order = _apply(order_id, actor=actor, role=Role.BRAND, event="approve", visible_to=actor)
+        # Brand approval puts payout in pending queue; it never auto-releases or marks paid/sent.
+        if order.creator_payout_paise > 0:
+            wallet, _ = CreatorWallet.objects.select_for_update().get_or_create(creator=order.creator)
+            already_queued = WithdrawalRequest.objects.filter(
+                creator=order.creator, payout_details__orderId=str(order.id)
+            ).exists()
+            if not already_queued:
+                WithdrawalRequest.objects.create(
+                    creator=order.creator,
+                    wallet=wallet,
+                    amount_paise=order.creator_payout_paise,
+                    currency="INR",
+                    payout_method="upi",
+                    payout_details={"orderId": str(order.id)},
+                    status="pending",
+                )
         _notify_other(order, actor, "order_approved", f"Your work on {order.title} was approved")
-    # Phase 2: an outbox event triggers the Razorpay Route transfer release, then `complete`.
     return order
+
+
+def submit_payment_claim(*, actor: User, order_id: UUID, utr: str, amount_paise: int) -> tuple[Order, Any]:
+    """Record a brand's manual UPI payment claim as a payments support ticket while staying awaiting_payment."""
+    from apps.support.models import TicketTopic
+    from apps.support.services import create_ticket
+
+    with transaction.atomic():
+        order = orders_visible_to(actor).select_for_update(of=("self",)).filter(pk=order_id).first()
+        if order is None:
+            raise NotFound()
+        if order.status != OrderStatus.AWAITING_PAYMENT:
+            raise Conflict(
+                f"Payment claim can only be submitted while awaiting payment (current status: '{order.status}').",
+                code="INVALID_STATUS",
+            )
+
+    title_snippet = (order.title or str(order.id))[:45]
+    subject = f"UPI payment claim UTR {utr} for {title_snippet}"[:120]
+    message = (
+        f"Brand submitted manual UPI payment claim for order {order.id} ({order.title}).\n"
+        f"UTR: {utr}\n"
+        f"Claimed amount: ₹{amount_paise / 100:.2f} ({amount_paise} paise)\n"
+        f"Expected order total: ₹{order.brand_total_paise / 100:.2f} ({order.brand_total_paise} paise)"
+    )
+    ticket = create_ticket(
+        user=actor,
+        topic=TicketTopic.PAYMENTS,
+        subject=subject,
+        message=message,
+        order_id=order.id,
+    )
+    return order, ticket
 
 
 def cancel(*, actor: User, order_id: UUID, reason: str) -> Order:

@@ -1,9 +1,20 @@
 """Strict serializers: DRF silently ignores unknown fields; we reject them (anti mass-assignment)."""
 
+import re
 from collections.abc import Mapping
 from typing import Any
 
 from rest_framework import serializers
+
+UTR_RE = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
+
+
+def normalize_utr(value: Any) -> str:
+    """Normalize and validate a UTR / bank transaction reference."""
+    cleaned = str(value or "").strip().upper()
+    if not UTR_RE.fullmatch(cleaned):
+        raise serializers.ValidationError("Enter a valid UTR (6-64 alphanumeric characters, '-' or '_').")
+    return cleaned
 
 
 class StrictMixin:

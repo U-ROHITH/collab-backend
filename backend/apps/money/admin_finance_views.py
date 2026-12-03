@@ -8,6 +8,7 @@ from django.db.models import Sum
 from django.http import HttpResponse
 from django.utils import timezone
 from drf_spectacular.utils import OpenApiParameter, extend_schema
+from rest_framework.exceptions import ValidationError
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -28,6 +29,9 @@ from apps.money.models import PlatformRule, WithdrawalRequest
 from apps.notifications.services import notify
 from apps.orders.admin_views import ESCROW_HELD_STATUSES
 from apps.orders.models import Order, OrderStatus
+from apps.orders.services import system_event
+
+RELEASED_PAYOUT_STATUSES = ("released", "completed")
 
 
 @extend_schema(tags=["Admin - Finance"])
@@ -82,7 +86,9 @@ class AdminFinanceSummaryView(APIView):
         escrow_held = held.aggregate(s=Sum("subtotal_paise"))["s"] or 0
 
         # Payouts processed in period
-        payouts_completed = WithdrawalRequest.objects.filter(status="completed", processed_at__gte=start_date)
+        payouts_completed = WithdrawalRequest.objects.filter(
+            status__in=RELEASED_PAYOUT_STATUSES, processed_at__gte=start_date
+        )
         payouts_processed = payouts_completed.aggregate(s=Sum("amount_paise"))["s"] or 0
 
         # Monthly breakdown
@@ -104,7 +110,9 @@ class AdminFinanceSummaryView(APIView):
             m_tds = m_orders.aggregate(s=Sum("tds_paise"))["s"] or 0
 
             m_payouts = (
-                WithdrawalRequest.objects.filter(status="completed", processed_at__gte=m_start, processed_at__lt=m_end)
+                WithdrawalRequest.objects.filter(
+                    status__in=RELEASED_PAYOUT_STATUSES, processed_at__gte=m_start, processed_at__lt=m_end
+                )
                 .aggregate(s=Sum("amount_paise"))["s"]
                 or 0
             )
@@ -132,7 +140,8 @@ class AdminFinanceSummaryView(APIView):
 
 
 STATUS_MAP = {
-    "paid": "completed",
+    "paid": "released",
+    "released": "released",
     "completed": "completed",
     "scheduled": "pending",
     "pending": "pending",
@@ -140,6 +149,15 @@ STATUS_MAP = {
     "cancelled": "rejected",
     "rejected": "rejected",
 }
+
+
+def _apply_status_filter(qs, st: str | None):  # type: ignore[no-untyped-def]
+    if not st:
+        return qs
+    lowered = st.lower()
+    if lowered in ("paid", "released", "completed"):
+        return qs.filter(status__in=RELEASED_PAYOUT_STATUSES)
+    return qs.filter(status=STATUS_MAP.get(lowered, st))
 
 
 @extend_schema(tags=["Admin - Finance"])
@@ -150,7 +168,9 @@ class AdminPayoutListView(APIView):
 
     @extend_schema(
         parameters=[
-            OpenApiParameter("status", str, description="paid, scheduled, processing, cancelled", required=False),
+            OpenApiParameter(
+                "status", str, description="paid, released, scheduled, processing, cancelled", required=False
+            ),
             OpenApiParameter("creatorId", str, description="Filter by creator UUID", required=False),
             OpenApiParameter("limit", int, description="Page limit (default: 20, max: 100)", required=False),
             OpenApiParameter("cursor", str, description="Pagination cursor ID", required=False),
@@ -159,11 +179,7 @@ class AdminPayoutListView(APIView):
     )
     def get(self, request: Request) -> Response:
         qs = WithdrawalRequest.objects.select_related("creator", "creator__user", "creator__user__kyc").all()
-
-        st = request.query_params.get("status")
-        if st:
-            db_status = STATUS_MAP.get(st.lower(), st)
-            qs = qs.filter(status=db_status)
+        qs = _apply_status_filter(qs, request.query_params.get("status"))
 
         c_id = request.query_params.get("creatorId")
         if c_id:
@@ -190,11 +206,7 @@ class AdminPayoutExportView(APIView):
     @extend_schema(responses={200: None})
     def get(self, request: Request) -> HttpResponse:
         qs = WithdrawalRequest.objects.select_related("creator", "creator__user", "creator__user__kyc").all()
-
-        st = request.query_params.get("status")
-        if st:
-            db_status = STATUS_MAP.get(st.lower(), st)
-            qs = qs.filter(status=db_status)
+        qs = _apply_status_filter(qs, request.query_params.get("status"))
 
         payouts = list(qs.order_by("-created_at"))
 
@@ -251,7 +263,7 @@ class AdminPayoutExportView(APIView):
 
 @extend_schema(tags=["Admin - Finance"])
 class AdminPayoutMarkSentView(APIView):
-    """Mark a pending or processing withdrawal/payout as sent/completed."""
+    """Mark a pending or processing withdrawal/payout as released/sent."""
 
     permission_classes = [RequireAdminRoles(AdminRole.FINANCE, AdminRole.SUPER_ADMIN)]
 
@@ -260,7 +272,10 @@ class AdminPayoutMarkSentView(APIView):
         inp = AdminPayoutMarkSentInput(data=request.data or {})
         inp.is_valid(raise_exception=True)
         v = inp.validated_data
-        reference = (v.get("reference") or v.get("utr") or "").strip()
+        raw_data = request.data if isinstance(request.data, dict) else {}
+        if "utr" in raw_data and not (v.get("utr") or "").strip():
+            raise ValidationError({"utr": ["UTR cannot be blank."]})
+        reference = (v.get("utr") or v.get("reference") or "").strip()
         note = (v.get("note") or "").strip()
 
         with transaction.atomic():
@@ -272,7 +287,7 @@ class AdminPayoutMarkSentView(APIView):
             )
             if withdrawal is None:
                 raise NotFound("Payout not found.")
-            if withdrawal.status == "completed":
+            if withdrawal.status in RELEASED_PAYOUT_STATUSES:
                 raise Conflict("Payout has already been marked as sent.", code="ALREADY_COMPLETED")
             if withdrawal.status == "rejected":
                 raise Conflict("Rejected payout cannot be marked as sent.", code="INVALID_STATUS")
@@ -281,14 +296,25 @@ class AdminPayoutMarkSentView(APIView):
             details = dict(withdrawal.payout_details or {})
             details["markedSentBy"] = str(request.user.id)
             if reference:
+                details["utr"] = reference
                 details["reference"] = reference
             if note:
                 details["note"] = note
 
-            withdrawal.status = "completed"
+            withdrawal.status = "released"
             withdrawal.processed_at = now
             withdrawal.payout_details = details
             withdrawal.save(update_fields=["status", "processed_at", "payout_details", "updated_at"])
+
+            order_id_raw = details.get("orderId")
+            if order_id_raw:
+                try:
+                    linked_order = Order.objects.filter(pk=UUID(str(order_id_raw))).first()
+                except (ValueError, TypeError):
+                    linked_order = None
+                if linked_order and linked_order.status == OrderStatus.APPROVED:
+                    reason = f"Payout released ({reference})" if reference else "Payout released by admin"
+                    system_event(order_id=linked_order.id, event="complete", reason=reason)
 
             audit = record_audit(
                 admin=request.user,
@@ -297,7 +323,7 @@ class AdminPayoutMarkSentView(APIView):
                 detail={
                     "creatorId": str(withdrawal.creator_id),
                     "amountPaise": withdrawal.amount_paise,
-                    **({"reference": reference} if reference else {}),
+                    **({"utr": reference, "reference": reference} if reference else {}),
                     **({"note": note} if note else {}),
                 },
             )
@@ -311,7 +337,7 @@ class AdminPayoutMarkSentView(APIView):
                     data={
                         "withdrawalId": str(withdrawal.id),
                         "amountPaise": withdrawal.amount_paise,
-                        **({"reference": reference} if reference else {}),
+                        **({"utr": reference, "reference": reference} if reference else {}),
                     },
                 )
 
