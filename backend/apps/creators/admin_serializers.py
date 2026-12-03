@@ -8,6 +8,7 @@ from apps.creators.models import Category, Creator
 from apps.creators.serializers import (
     STAT_KEYS,
     STATS_PLATFORMS,
+    GalleryLinkOutput,
     RepliesWithinField,
     build_platform_url,
     normalize_handle,
@@ -114,7 +115,7 @@ class AdminCreatorListOutput(serializers.ModelSerializer):
 
     def get_handle(self, obj: Creator) -> str:
         links = obj.social_media_links if isinstance(obj.social_media_links, dict) else {}
-        order = [p for p in (obj.primary_platform, "instagram", "youtube", "other") if p]
+        order = (obj.primary_platform,) if obj.primary_platform else (*STATS_PLATFORMS, "other")
         for platform in order:
             raw = links.get(platform)
             if isinstance(raw, dict):
@@ -187,7 +188,7 @@ class AdminCreatorDetailOutput(AdminCreatorListOutput):
     youtube = serializers.SerializerMethodField()
     engagementRate = serializers.SerializerMethodField()  # noqa: N815
     packages = serializers.SerializerMethodField()
-    gallery = serializers.SerializerMethodField()
+    gallery = GalleryLinkOutput(source="media", many=True, read_only=True)
     reviewCount = serializers.IntegerField(source="rating_count", read_only=True)  # noqa: N815
     repliesWithin = RepliesWithinField(source="replies_within", allow_null=True)  # noqa: N815
     followerCount = serializers.IntegerField(source="follower_count", allow_null=True)  # noqa: N815
@@ -292,17 +293,6 @@ class AdminCreatorDetailOutput(AdminCreatorListOutput):
             }
             for p in obj.packages.all()
         ]
-
-    def get_gallery(self, obj: Creator) -> list[dict[str, Any]]:
-        items = []
-        for m in obj.media.select_related("upload").all():
-            upload = getattr(m, "upload", None)
-            items.append({
-                "id": str(m.id),
-                "url": sign_media_url(m.url) or m.url,
-                "title": (getattr(upload, "original_filename", "") or "") if upload else "",
-            })
-        return items
 
     def get_user(self, obj: Creator) -> dict[str, Any] | None:
         return serialize_admin_user_summary(obj.user)

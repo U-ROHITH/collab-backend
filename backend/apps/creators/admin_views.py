@@ -177,6 +177,7 @@ class AdminCreatorCurateView(APIView):
             creator = (
                 Creator.objects.select_for_update(of=("self",))
                 .select_related("user", "user__kyc")
+                .prefetch_related("media__upload")
                 .filter(pk=id)
                 .first()
             )

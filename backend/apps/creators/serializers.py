@@ -392,8 +392,7 @@ def serialize_portfolio_items(raw_items: Any) -> list[dict[str, str]]:
     return out
 
 
-class GalleryItemOutput(serializers.Serializer):
-    id = serializers.UUIDField()
+class GalleryLinkOutput(serializers.Serializer):
     url = serializers.SerializerMethodField()
     title = serializers.SerializerMethodField()
 
@@ -403,6 +402,10 @@ class GalleryItemOutput(serializers.Serializer):
     def get_title(self, obj: Any) -> str:
         upload = getattr(obj, "upload", None)
         return (getattr(upload, "original_filename", "") or "") if upload else ""
+
+
+class GalleryItemOutput(GalleryLinkOutput):
+    id = serializers.UUIDField()
 
 
 class CreatorDetailOutput(CreatorCardOutput):

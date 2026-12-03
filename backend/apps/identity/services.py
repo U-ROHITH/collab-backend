@@ -395,15 +395,12 @@ def update_user_phone(*, user: User, raw_phone: str | None) -> User:
     """Validate, normalize, and update a user's mobile number, enforcing global uniqueness (cannot be cleared)."""
     norm_phone = normalize_phone(raw_phone or "")
 
-    if user.phone == norm_phone:
-        return user
-
-    if User.objects.filter(phone=norm_phone).exclude(pk=user.pk).exists():
-        raise Conflict("An account with this mobile number already exists.", code="USER_EXISTS")
-
     try:
         with transaction.atomic():
             locked = User.objects.select_for_update().get(pk=user.pk)
+            if locked.phone == norm_phone:
+                user.phone = norm_phone
+                return user
             if User.objects.filter(phone=norm_phone).exclude(pk=locked.pk).exists():
                 raise Conflict("An account with this mobile number already exists.", code="USER_EXISTS")
             locked.phone = norm_phone

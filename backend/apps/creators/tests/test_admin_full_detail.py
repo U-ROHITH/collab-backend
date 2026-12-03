@@ -1,14 +1,18 @@
 import uuid
+from importlib import import_module
 from typing import Any
 
 import pytest
+from django.apps import apps
+from django.db import connection
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from apps.creators.models import ApprovalStatus, CreatorPackage, Platform
+from apps.core.media import unwrap_signed_media_url
+from apps.creators.models import ApprovalStatus, Creator, CreatorPackage, Platform
 from apps.creators.tests.test_avatar_visibility import _upload_avatar
 from apps.identity.models import AdminRole, Role, User
-from apps.identity.services import issue_admin_tokens
+from apps.identity.services import issue_admin_tokens, update_user_phone
 from apps.kyc.models import KycProfile, KycStatus
 from apps.uploads.tests.test_uploads import png_with_gps_exif, staging_key, start
 
@@ -151,25 +155,47 @@ def test_creator_profile_persists_dob_gender_portfolio_phone_and_admin_detail_wo
     assert len(d["portfolio"]) == 1
     assert "/v1/media/signed/?" in d["portfolio"][0]["url"]
     assert d["portfolio"][0]["title"] == "Flagship Phone Review"
-    assert d["instagram"]["handle"] == "aarav.tech"
-    assert d["instagram"]["followersCount"] == 18000
-    assert d["instagram"]["avgViews"] == 6000
-    assert d["instagram"]["engagementRate"] == 4.2
-    assert d["instagram"]["url"] == "https://www.instagram.com/aarav.tech/"
-    assert d["youtube"]["handle"] == "aaravtech"
-    assert d["youtube"]["followersCount"] == 42000
+    assert d["instagram"] == {
+        "handle": "aarav.tech",
+        "url": "https://www.instagram.com/aarav.tech/",
+        "followersCount": 18000,
+        "avgViews": 6000,
+        "engagementRate": 4.2,
+        "verified": False,
+    }
+    assert d["youtube"] == {
+        "handle": "aaravtech",
+        "url": "https://www.youtube.com/@aaravtech",
+        "followersCount": 42000,
+        "avgViews": 15000,
+        "engagementRate": 5.5,
+        "verified": False,
+    }
     assert d["followers"] == 60000
     assert d["engagementRate"] == 5.5
-    assert [(p["id"], p["price"], p["active"]) for p in d["packages"]] == [
-        (str(p2.id), 150_000, False),
-        (str(p1.id), 450_000, True),
+    assert d["packages"] == [
+        {
+            "id": str(p.id),
+            "title": p.title,
+            "platform": p.platform,
+            "deliverables": p.deliverables,
+            "price": p.price_paise,
+            "deliveryDays": p.delivery_days,
+            "active": p.active,
+        }
+        for p in (p2, p1)
     ]
     assert d["slug"] == creator.slug
     assert d["verified"] is False
     assert d["rating"] is None
     assert d["reviewCount"] == 0
     assert d["repliesWithin"] == "6h"
-    assert len(d["gallery"]) == 1 and "/v1/media/signed/?" in d["gallery"][0]["url"]
+    gallery_item = creator.media.get()
+    assert len(d["gallery"]) == 1
+    (gallery,) = d["gallery"]
+    assert set(gallery) == {"url", "title"}
+    assert unwrap_signed_media_url(gallery["url"]) == gallery_item.url
+    assert gallery["title"] == gallery_item.upload.original_filename
     assert d["user"]["id"] == str(user.id)
     assert d["user"]["email"] == user.email
     assert d["user"]["fullName"] == "Aarav Sharma"
@@ -186,6 +212,52 @@ def test_admin_creator_detail_null_unconnected_platforms(make_creator: Any) -> N
     assert d["youtube"] is None
     assert d["followers"] == 0
     assert d["portfolio"] == []
+
+
+def test_admin_creator_list_uses_primary_handle_when_platform_is_selected(make_creator: Any) -> None:
+    client = make_creator("Primary Platform Creator")
+    response = client.patch(
+        "/v1/creators/me/",
+        {"primaryPlatform": "youtube", "instagram": {"handle": "secondary", "followersCount": 100}},
+        format="json",
+    )
+    assert response.status_code == 200, response.json()
+
+    response = _super_admin().get("/v1/admin/users/creators/")
+    assert response.status_code == 200, response.json()
+    (item,) = response.json()["data"]
+    assert item["handle"] == ""
+    assert item["followers"] == 100
+    assert item["city"] == ""
+
+
+def test_backfill_creator_phone_preserves_existing_profile_phones(make_creator: Any) -> None:
+    legacy_user = make_creator("Legacy Creator").user
+    existing_user = make_creator("Existing Creator").user
+    Creator.objects.filter(user=legacy_user).update(phone="")
+    Creator.objects.filter(user=existing_user).update(phone="+919999999999")
+    unclaimed = Creator.objects.create(display_name="Unclaimed Creator", slug="unclaimed")
+
+    migration = import_module("apps.creators.migrations.0013_backfill_creator_phone")
+    migration.backfill_creator_phones(apps, connection.schema_editor())
+
+    assert Creator.objects.get(user=legacy_user).phone == legacy_user.phone
+    assert Creator.objects.get(user=existing_user).phone == "+919999999999"
+    unclaimed.refresh_from_db()
+    assert unclaimed.phone == ""
+
+
+def test_updating_phone_through_stale_user_keeps_creator_in_sync(make_creator: Any) -> None:
+    stale_user = make_creator().user
+    current_user = User.objects.get(pk=stale_user.pk)
+    original_phone = stale_user.phone
+    update_user_phone(user=current_user, raw_phone="98765 11223")
+
+    update_user_phone(user=stale_user, raw_phone=original_phone)
+
+    current_user.refresh_from_db()
+    assert current_user.phone == original_phone
+    assert current_user.creator.phone == original_phone
 
 
 def test_admin_brand_detail_returns_all_saved_fields_and_user_metadata(make_brand: Any) -> None:
@@ -205,6 +277,7 @@ def test_admin_brand_detail_returns_all_saved_fields_and_user_metadata(make_bran
             "industry": "Beauty",
             "legalName": "Verda Botanicals Pvt Ltd",
             "gstin": "32AABCV1234F1Z5",
+            "gstinStatus": "pending",
             "stateCode": "32",
             "billingAddress": {"line1": "MG Road", "city": "Kochi", "state": "Kerala", "pincode": "682016"},
             "contactName": "Meera Nair",
@@ -215,6 +288,7 @@ def test_admin_brand_detail_returns_all_saved_fields_and_user_metadata(make_bran
             "linkedin": "https://linkedin.com/company/verda-skincare",
             "twitter": "https://x.com/verdaskincare",
             "youtube": "https://youtube.com/@verdaskincare",
+            "socialLinks": {"pinterest": "https://pinterest.com/verdaskincare"},
         },
         format="json",
     )
@@ -234,6 +308,7 @@ def test_admin_brand_detail_returns_all_saved_fields_and_user_metadata(make_bran
     assert d["industry"] == "Beauty"
     assert d["legalName"] == "Verda Botanicals Pvt Ltd"
     assert d["gstin"] == "32AABCV1234F1Z5"
+    assert d["gstinStatus"] == "pending"
     assert d["stateCode"] == "32"
     assert d["billingAddress"]["city"] == "Kochi"
     assert d["contactName"] == "Meera Nair"
@@ -245,6 +320,8 @@ def test_admin_brand_detail_returns_all_saved_fields_and_user_metadata(make_bran
     assert d["twitter"] == "https://x.com/verdaskincare"
     assert d["youtube"] == "https://youtube.com/@verdaskincare"
     assert d["socials"]["instagram"] == "https://instagram.com/verdaskincare"
+    assert d["socialLinks"] == d["socials"]
+    assert d["socials"]["pinterest"] == "https://pinterest.com/verdaskincare"
     assert d["user"]["id"] == str(owner.id)
     assert d["user"]["email"] == owner.email
     assert d["user"]["fullName"] == "Meera Nair"

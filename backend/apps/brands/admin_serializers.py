@@ -133,6 +133,7 @@ class AdminBrandDetailOutput(AdminBrandListOutput):
     socials = serializers.SerializerMethodField()
     socialLinks = serializers.SerializerMethodField()  # noqa: N815
     companyPan = serializers.CharField(source="company_pan", allow_blank=True)  # noqa: N815
+    gstinStatus = serializers.CharField(source="gstin_status")  # noqa: N815
     signatoryName = serializers.CharField(source="signatory_name", allow_blank=True)  # noqa: N815
     signatoryDesignation = serializers.CharField(source="signatory_designation", allow_blank=True)  # noqa: N815
     billingAddress = serializers.JSONField(source="billing_address")  # noqa: N815
@@ -156,6 +157,7 @@ class AdminBrandDetailOutput(AdminBrandListOutput):
             "socials",
             "socialLinks",
             "companyPan",
+            "gstinStatus",
             "cin",
             "signatoryName",
             "signatoryDesignation",
