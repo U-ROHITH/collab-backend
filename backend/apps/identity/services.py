@@ -440,7 +440,7 @@ def update_me(*, user: User, full_name: str | None = None, phone: str | None = N
 def register_with_password(
     *,
     email: str,
-    phone: str,
+    phone: str | None = None,
     password: str,
     role: str,
     full_name: str,
@@ -455,10 +455,11 @@ def register_with_password(
         raise DomainError("Invalid role.", code="INVALID_ROLE")
 
     norm_email = email.strip().lower()
-    norm_phone = normalize_phone(phone)
+    cleaned_phone = (phone or "").strip()
+    norm_phone = normalize_phone(cleaned_phone) if cleaned_phone else None
     if User.objects.filter(email__iexact=norm_email).exists():
         raise Conflict("An account with this email already exists.", code="USER_EXISTS")
-    if User.objects.filter(phone=norm_phone).exists():
+    if norm_phone is not None and User.objects.filter(phone=norm_phone).exists():
         raise Conflict("An account with this mobile number already exists.", code="USER_EXISTS")
 
     try:
@@ -484,7 +485,9 @@ def register_with_password(
     except IntegrityError:
         if User.objects.filter(email__iexact=norm_email).exists():
             raise Conflict("An account with this email already exists.", code="USER_EXISTS") from None
-        raise Conflict("An account with this mobile number already exists.", code="USER_EXISTS") from None
+        if norm_phone is not None:
+            raise Conflict("An account with this mobile number already exists.", code="USER_EXISTS") from None
+        raise
 
     user = User.objects.select_related("brand", "creator", "kyc").get(pk=user.pk)
     return issue_tokens(user, method="password")

@@ -89,7 +89,7 @@ class GoogleSignInView(APIView):
 
 
 class RegisterView(APIView):
-    """POST {email, phone, password, confirmPassword, role, fullName, brandName | displayName}
+    """POST {email, phone?, password, confirmPassword, role, fullName, brandName | displayName}
     -> {access, refresh, user}."""
 
     authentication_classes: list = []
@@ -103,7 +103,7 @@ class RegisterView(APIView):
         v = data.validated_data
         result = services.register_with_password(
             email=v["email"],
-            phone=v["phone"],
+            phone=v.get("phone"),
             password=v["password"],
             role=v["role"],
             full_name=v["fullName"],

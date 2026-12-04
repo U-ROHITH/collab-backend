@@ -175,7 +175,7 @@ class SignupCompleteInput(StrictSerializer):
 
 class RegisterInput(StrictSerializer):
     email = serializers.EmailField(max_length=254)
-    phone = serializers.CharField(max_length=20)
+    phone = serializers.CharField(max_length=20, required=False, allow_blank=True, allow_null=True, default=None)
     password = serializers.CharField(max_length=128, write_only=True, trim_whitespace=False)
     confirmPassword = serializers.CharField(max_length=128, write_only=True, trim_whitespace=False)  # noqa: N815
     role = serializers.ChoiceField(choices=[Role.BRAND, Role.CREATOR])
@@ -186,10 +186,17 @@ class RegisterInput(StrictSerializer):
     def validate_email(self, value: str) -> str:
         return value.strip().lower()
 
-    def validate_phone(self, value: str) -> str:
+    def validate_phone(self, value: str | None) -> str | None:
+        cleaned = (value or "").strip()
+        if not cleaned:
+            return None
+        from apps.core.exceptions import DomainError
         from apps.identity.services import normalize_phone
 
-        return normalize_phone(value)
+        try:
+            return normalize_phone(cleaned)
+        except DomainError as exc:
+            raise serializers.ValidationError(exc.message) from None
 
     def validate_fullName(self, value: str) -> str:  # noqa: N802
         cleaned = value.strip()

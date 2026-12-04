@@ -628,7 +628,7 @@ def test_admin_campaign_list_output_status_and_note(brand: APIClient, campaign_p
 def test_direct_register_without_otp_and_login_parity() -> None:
     anon = APIClient()
 
-    # Register brand directly without OTP (requires both email and phone)
+    # Register brand directly without OTP (phone is optional)
     brand_payload = {
         "email": "DirectBrand@Example.com",
         "phone": "98765 43210",
@@ -668,10 +668,10 @@ def test_direct_register_without_otp_and_login_parity() -> None:
     assert c_resp.json()["data"]["user"]["phone"] == "+919876543211"
     assert Creator.objects.get(user__email="directcreator@example.com").display_name == "Rohan Creates"
 
-    # Missing phone or email -> 400 VALIDATION_ERROR; invalid phone -> 422 INVALID_PHONE
+    # Missing phone succeeds (201, phone=None); missing email or invalid phone -> 400 VALIDATION_ERROR
     no_phone = {k: v for k, v in brand_payload.items() if k != "phone"}
     no_phone_resp = anon.post("/v1/auth/register/", {**no_phone, "email": "nophone@example.com"}, format="json")
-    assert no_phone_resp.status_code == 400 and "phone" in no_phone_resp.json()["error"]["details"]
+    assert no_phone_resp.status_code == 201 and no_phone_resp.json()["data"]["user"]["phone"] is None
     no_email = {k: v for k, v in brand_payload.items() if k != "email"}
     no_email_resp = anon.post("/v1/auth/register/", {**no_email, "phone": "9876543219"}, format="json")
     assert no_email_resp.status_code == 400 and "email" in no_email_resp.json()["error"]["details"]
@@ -680,7 +680,7 @@ def test_direct_register_without_otp_and_login_parity() -> None:
         {**brand_payload, "email": "badphone@example.com", "phone": "12345"},
         format="json",
     )
-    assert bad_phone_resp.status_code == 422 and bad_phone_resp.json()["error"]["code"] == "INVALID_PHONE"
+    assert bad_phone_resp.status_code == 400 and "phone" in bad_phone_resp.json()["error"]["details"]
 
     # Duplicate email or duplicate phone -> 409 USER_EXISTS
     dup_email = anon.post("/v1/auth/register/", {**brand_payload, "phone": "9876543218"}, format="json")
