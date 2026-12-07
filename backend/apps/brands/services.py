@@ -3,16 +3,18 @@ from uuid import UUID
 
 from django.db import IntegrityError, transaction
 
-from apps.brands.models import Brand, BrandList, BrandListItem, CartItem
+from apps.brands.models import Brand, BrandHiddenCreator, BrandList, BrandListItem, CartItem
 from apps.core.exceptions import Conflict, DomainError, NotFound
-from apps.creators.models import CreatorPackage
+from apps.creators.models import Creator, CreatorPackage
 from apps.creators.selectors import public_creators
 from apps.identity.models import User
 
 _BRAND_FIELDS = {
     "name": "name",
     "about": "about",
+    "location": "location",
     "contactName": "contact_name",
+    "contactRole": "contact_role",
     "email": "email",
     "website": "website",
     "industry": "industry",
@@ -91,12 +93,22 @@ def update_brand(*, brand: Brand, data: dict[str, Any]) -> Brand:
         brand.social_links = social_links
 
     logo_upload_id = data.pop("logoUploadId", None)
+    logo_aliases = [data.pop(k, _SENTINEL) for k in ("logoUrl", "logo", "avatarUrl")]
+    resolved_logo = _SENTINEL
+    for candidate in logo_aliases:
+        if candidate is not _SENTINEL:
+            if resolved_logo is _SENTINEL or candidate:
+                resolved_logo = candidate
+
     if logo_upload_id:
         from apps.uploads.models import Upload
 
         upload = Upload.objects.filter(pk=logo_upload_id, owner=brand.owner).first()
         if upload and upload.public_url:
-            data["logoUrl"] = upload.public_url
+            resolved_logo = upload.public_url
+
+    if resolved_logo is not _SENTINEL:
+        data["logoUrl"] = resolved_logo
 
     if "category" in data and "industry" not in data:
         data["industry"] = data["category"]
@@ -141,7 +153,46 @@ def update_brand(*, brand: Brand, data: dict[str, Any]) -> Brand:
             if "phone" not in update_fields:
                 update_fields.append("phone")
         brand.save(update_fields=update_fields)
+    from apps.core.public_cache import invalidate
+
+    invalidate()
     return brand
+
+
+# --- Hidden Creators --------------------------------------------------------------------------
+def list_hidden_creator_ids(*, brand: Brand) -> list[str]:
+    return [str(cid) for cid in BrandHiddenCreator.objects.filter(brand=brand).values_list("creator_id", flat=True)]
+
+
+def replace_hidden_creators(*, brand: Brand, creator_ids: list[UUID]) -> list[str]:
+    unique_ids: list[UUID] = []
+    seen: set[UUID] = set()
+    for cid in creator_ids:
+        if cid not in seen:
+            seen.add(cid)
+            unique_ids.append(cid)
+
+    existing = set(Creator.objects.filter(pk__in=unique_ids).values_list("pk", flat=True))
+    missing = [str(cid) for cid in unique_ids if cid not in existing]
+    if missing:
+        raise NotFound(f"Creator not found: {missing[0]}")
+
+    with transaction.atomic():
+        BrandHiddenCreator.objects.filter(brand=brand).delete()
+        BrandHiddenCreator.objects.bulk_create(
+            [BrandHiddenCreator(brand=brand, creator_id=cid) for cid in unique_ids]
+        )
+    return [str(cid) for cid in unique_ids]
+
+
+def add_hidden_creator(*, brand: Brand, creator_id: UUID) -> None:
+    if not Creator.objects.filter(pk=creator_id).exists():
+        raise NotFound("Creator not found.")
+    BrandHiddenCreator.objects.get_or_create(brand=brand, creator_id=creator_id)
+
+
+def remove_hidden_creator(*, brand: Brand, creator_id: UUID) -> None:
+    BrandHiddenCreator.objects.filter(brand=brand, creator_id=creator_id).delete()
 
 
 # --- Lists ------------------------------------------------------------------------------------

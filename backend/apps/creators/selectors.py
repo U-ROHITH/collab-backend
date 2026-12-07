@@ -1,6 +1,9 @@
+from calendar import monthrange
+from datetime import date
 from typing import Any
 
 from django.db.models import Min, Prefetch, Q, QuerySet
+from django.utils import timezone
 
 from apps.creators.models import ApprovalStatus, Creator, CreatorPackage
 
@@ -21,6 +24,12 @@ def public_creators() -> QuerySet[Creator]:
     )
 
 
+def _shift_years(ref: date, years: int) -> date:
+    target_year = ref.year + years
+    last_day = monthrange(target_year, ref.month)[1]
+    return date(target_year, ref.month, min(ref.day, last_day))
+
+
 def search_creators(params: dict[str, Any]) -> QuerySet[Creator]:
     qs = public_creators()
     if q := params.get("q"):
@@ -37,6 +46,13 @@ def search_creators(params: dict[str, Any]) -> QuerySet[Creator]:
         qs = qs.filter(primary_platform=platform)
     if params.get("verified"):
         qs = qs.filter(verified=True)
+    if gender := params.get("gender"):
+        qs = qs.filter(gender=gender)
+    today = timezone.localdate()
+    if (min_age := params.get("minAge")) is not None:
+        qs = qs.filter(dob__lte=_shift_years(today, -int(min_age)))
+    if (max_age := params.get("maxAge")) is not None:
+        qs = qs.filter(dob__gt=_shift_years(today, -(int(max_age) + 1)))
     if (min_price := params.get("minPrice")) is not None:
         qs = qs.filter(starting_price__gte=min_price)
     if (max_price := params.get("maxPrice")) is not None:

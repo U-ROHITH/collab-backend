@@ -47,4 +47,5 @@ def brand_public(b: Any) -> dict[str, Any]:
         "industry": b.industry,
         "website": b.website or None,
         "city": city,
+        "location": getattr(b, "location", "") or city,
     }

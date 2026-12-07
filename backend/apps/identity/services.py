@@ -759,7 +759,7 @@ def anonymise_user(
     write_audit: bool = True,
 ) -> tuple[User, dict[str, str]]:
     """Deactivate and scrub all PII from a user account while preserving financial/order history."""
-    from apps.brands.models import Brand, BrandList, CartItem
+    from apps.brands.models import Brand, BrandHiddenCreator, BrandList, CartItem
     from apps.campaigns.models import Bid, BidStatus, Campaign, ModerationStatus
     from apps.core.public_cache import invalidate
     from apps.creators.models import ApprovalStatus, Creator, CreatorPackage
@@ -805,6 +805,7 @@ def anonymise_user(
             creator.approval_status = ApprovalStatus.REJECTED
             creator.save()
             CreatorPackage.objects.filter(creator=creator).update(active=False, updated_at=now)
+            BrandHiddenCreator.objects.filter(creator=creator).delete()
             Bid.objects.filter(creator=creator, status=BidStatus.PENDING).update(
                 status=BidStatus.WITHDRAWN, updated_at=now
             )
@@ -817,7 +818,9 @@ def anonymise_user(
             brand.logo_url = ""
             brand.legal_name = ""
             brand.about = ""
+            brand.location = ""
             brand.contact_name = ""
+            brand.contact_role = ""
             brand.phone = ""
             brand.email = ""
             brand.instagram = ""
@@ -833,6 +836,7 @@ def anonymise_user(
             brand.signatory_name = ""
             brand.signatory_designation = ""
             brand.save()
+            BrandHiddenCreator.objects.filter(brand=brand).delete()
             CartItem.objects.filter(brand=brand).delete()
             BrandList.objects.filter(brand=brand).delete()
             Campaign.objects.filter(brand=brand, moderation_status=ModerationStatus.LIVE).update(
@@ -988,15 +992,8 @@ def delete_user_completely(*, user: User, write_audit: bool = True) -> None:
         user.delete()  # notifications, uploads and the rest cascade
 
 
-def super_admin_delete_user(
-    *,
-    raw_id: UUID,
-    resolved_user_id: UUID,
-    admin: User,
-    reason: str,
-    idempotency_key: str = "",
-) -> None:
-    """Super-admin user deletion with obligation guard, session revocation, and idempotent auditing."""
+def _assert_no_open_obligations(user: User) -> tuple[Any | None, Any | None]:
+    """Raise 409 OPEN_OBLIGATIONS_EXIST if the user has open orders or pending payouts."""
     from apps.brands.models import Brand
     from apps.creators.models import Creator
     from apps.money.models import WithdrawalRequest
@@ -1013,6 +1010,94 @@ def super_admin_delete_user(
     )
     pending_payout_statuses = ("pending", "processing")
 
+    creator = Creator.objects.filter(user=user).only("id").first()
+    brand = Brand.objects.filter(owner=user).only("id").first()
+
+    if creator is not None:
+        open_order = (
+            Order.objects.filter(creator=creator, status__in=open_order_statuses).only("id", "status").first()
+        )
+        if open_order is not None:
+            raise Conflict(
+                f"Cannot delete user with open order {open_order.id} ({open_order.status}).",
+                code="OPEN_OBLIGATIONS_EXIST",
+            )
+        pending_payout = (
+            WithdrawalRequest.objects.filter(creator=creator, status__in=pending_payout_statuses)
+            .only("id", "status")
+            .first()
+        )
+        if pending_payout is not None:
+            raise Conflict(
+                f"Cannot delete user with pending payout {pending_payout.id} ({pending_payout.status}).",
+                code="OPEN_OBLIGATIONS_EXIST",
+            )
+
+    if brand is not None:
+        open_order = Order.objects.filter(brand=brand, status__in=open_order_statuses).only("id", "status").first()
+        if open_order is not None:
+            raise Conflict(
+                f"Cannot delete user with open order {open_order.id} ({open_order.status}).",
+                code="OPEN_OBLIGATIONS_EXIST",
+            )
+
+    return creator, brand
+
+
+def delete_self_account(*, user: User, reason: str = "") -> str:
+    """Delete or anonymise the authenticated user's own account and revoke all sessions."""
+    uid = str(user.pk)
+    with transaction.atomic():
+        locked = User.objects.select_for_update().get(pk=user.pk)
+        if locked.role == Role.ADMIN or locked.is_staff or locked.is_superuser:
+            raise Forbidden("Administrator accounts cannot be self-deleted.", code="ADMIN_ACCOUNT_PROTECTED")
+
+        creator, brand = _assert_no_open_obligations(locked)
+        outcome = "deleted"
+        try:
+            delete_user_completely(user=locked, write_audit=False)
+        except Conflict as exc:
+            if exc.code != "USER_HAS_FINANCIAL_RECORDS":
+                raise
+            anonymise_user(
+                user=locked,
+                admin=None,
+                reason=reason or "Self-service account deletion",
+                write_audit=False,
+            )
+            outcome = "anonymised"
+
+        metadata: dict[str, Any] = {
+            "userId": uid,
+            "outcome": outcome,
+            "deletedAt": timezone.now().isoformat(),
+        }
+        if reason:
+            metadata["reason"] = reason
+        if creator is not None:
+            metadata["creatorId"] = str(creator.pk)
+        if brand is not None:
+            metadata["brandId"] = str(brand.pk)
+
+        AuditLog.objects.create(
+            actor=None,
+            action="account.self_deleted",
+            entity_type="user",
+            entity_id=uid,
+            metadata=metadata,
+        )
+        return outcome
+
+
+def super_admin_delete_user(
+    *,
+    raw_id: UUID,
+    resolved_user_id: UUID,
+    admin: User,
+    reason: str,
+    idempotency_key: str = "",
+) -> None:
+    """Super-admin user deletion with obligation guard, session revocation, and idempotent auditing."""
     def _already_deleted() -> bool:
         if AuditLog.objects.filter(
             entity_type="user",
@@ -1046,42 +1131,7 @@ def super_admin_delete_user(
         if locked.pk == admin.pk:
             raise Conflict("You cannot delete your own account.", code="SELF_DELETE_FORBIDDEN")
 
-        creator = Creator.objects.filter(user=locked).only("id").first()
-        brand = Brand.objects.filter(owner=locked).only("id").first()
-
-        if creator is not None:
-            open_order = (
-                Order.objects.filter(creator=creator, status__in=open_order_statuses)
-                .only("id", "status")
-                .first()
-            )
-            if open_order is not None:
-                raise Conflict(
-                    f"Cannot delete user with open order {open_order.id} ({open_order.status}).",
-                    code="OPEN_OBLIGATIONS_EXIST",
-                )
-            pending_payout = (
-                WithdrawalRequest.objects.filter(creator=creator, status__in=pending_payout_statuses)
-                .only("id", "status")
-                .first()
-            )
-            if pending_payout is not None:
-                raise Conflict(
-                    f"Cannot delete user with pending payout {pending_payout.id} ({pending_payout.status}).",
-                    code="OPEN_OBLIGATIONS_EXIST",
-                )
-
-        if brand is not None:
-            open_order = (
-                Order.objects.filter(brand=brand, status__in=open_order_statuses)
-                .only("id", "status")
-                .first()
-            )
-            if open_order is not None:
-                raise Conflict(
-                    f"Cannot delete user with open order {open_order.id} ({open_order.status}).",
-                    code="OPEN_OBLIGATIONS_EXIST",
-                )
+        creator, brand = _assert_no_open_obligations(locked)
 
         try:
             delete_user_completely(user=locked, write_audit=False)

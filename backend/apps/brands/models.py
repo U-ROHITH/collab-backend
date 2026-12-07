@@ -11,6 +11,7 @@ class Brand(BaseModel):
     owner = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="brand")
     name = models.CharField(max_length=120)
     about = models.TextField(max_length=2000, blank=True, default="")
+    location = models.CharField(max_length=120, blank=True, default="")
     website = models.URLField(max_length=300, blank=True)
     industry = models.CharField(max_length=80, blank=True)
     logo_url = models.URLField(max_length=500, blank=True)
@@ -19,6 +20,7 @@ class Brand(BaseModel):
     state_code = models.CharField(max_length=2, blank=True)  # for CGST/SGST vs IGST
     billing_address = models.JSONField(default=dict, blank=True)
     contact_name = models.CharField(max_length=120, blank=True, default="")
+    contact_role = models.CharField(max_length=80, blank=True, default="")
     phone = models.CharField(max_length=16, blank=True, default="")
     email = models.EmailField(blank=True, default="")
     instagram = models.CharField(max_length=300, blank=True, default="")
@@ -67,3 +69,16 @@ class CartItem(BaseModel):
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["brand", "package"], name="uniq_package_in_cart")]
+
+
+class BrandHiddenCreator(BaseModel):
+    """Creators hidden by a brand from discovery/shortlisting."""
+
+    brand = models.ForeignKey(Brand, on_delete=models.CASCADE, related_name="hidden_creators")
+    creator = models.ForeignKey("creators.Creator", on_delete=models.CASCADE, related_name="+")
+
+    class Meta:
+        ordering = ("-created_at", "-id")
+        constraints = [
+            models.UniqueConstraint(fields=["brand", "creator"], name="uniq_hidden_creator_per_brand")
+        ]

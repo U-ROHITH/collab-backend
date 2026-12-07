@@ -102,7 +102,9 @@ def test_creator_profile_persists_dob_gender_portfolio_phone_and_admin_detail_wo
     user.refresh_from_db()
     assert user.phone == "+919876511223"
     assert creator.phone == "+919876511223"
-    assert creator.portfolio == [{"url": "https://cdn.example.com/work/reel1.mp4", "title": "Flagship Phone Review"}]
+    assert creator.portfolio == [
+        {"url": "https://cdn.example.com/work/reel1.mp4", "title": "Flagship Phone Review", "platform": "web"}
+    ]
 
     # Create both an active and an inactive package
     p1 = CreatorPackage.objects.create(

@@ -123,8 +123,10 @@ class AdminBrandListOutput(serializers.ModelSerializer):
 
 class AdminBrandDetailOutput(AdminBrandListOutput):
     about = serializers.CharField(allow_blank=True)
+    location = serializers.CharField(allow_blank=True)
     stateCode = serializers.CharField(source="state_code", allow_blank=True)  # noqa: N815
     contactName = serializers.CharField(source="contact_name", allow_blank=True)  # noqa: N815
+    contactRole = serializers.CharField(source="contact_role", allow_blank=True)  # noqa: N815
     instagram = serializers.CharField(allow_blank=True)
     linkedin = serializers.CharField(allow_blank=True)
     twitter = serializers.SerializerMethodField()
@@ -147,8 +149,10 @@ class AdminBrandDetailOutput(AdminBrandListOutput):
     class Meta(AdminBrandListOutput.Meta):
         fields = AdminBrandListOutput.Meta.fields + (
             "about",
+            "location",
             "stateCode",
             "contactName",
+            "contactRole",
             "instagram",
             "linkedin",
             "twitter",

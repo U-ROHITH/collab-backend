@@ -11,6 +11,7 @@ from apps.creators.serializers import (
     GalleryLinkOutput,
     RepliesWithinField,
     build_platform_url,
+    compute_age,
     normalize_handle,
     serialize_portfolio_items,
 )
@@ -183,6 +184,8 @@ class AdminCreatorDetailOutput(AdminCreatorListOutput):
     region = serializers.SerializerMethodField()
     state = serializers.SerializerMethodField()
     languages = serializers.SerializerMethodField()
+    dateOfBirth = serializers.DateField(source="dob", read_only=True, allow_null=True)  # noqa: N815
+    age = serializers.SerializerMethodField()
     portfolio = serializers.SerializerMethodField()
     instagram = serializers.SerializerMethodField()
     youtube = serializers.SerializerMethodField()
@@ -209,6 +212,8 @@ class AdminCreatorDetailOutput(AdminCreatorListOutput):
             "state",
             "languages",
             "dob",
+            "dateOfBirth",
+            "age",
             "gender",
             "portfolio",
             "instagram",
@@ -240,6 +245,9 @@ class AdminCreatorDetailOutput(AdminCreatorListOutput):
         links = obj.social_media_links if isinstance(obj.social_media_links, dict) else {}
         langs = links.get("languages", [])
         return langs if isinstance(langs, list) else []
+
+    def get_age(self, obj: Creator) -> int | None:
+        return compute_age(obj.dob)
 
     def get_portfolio(self, obj: Creator) -> list[dict[str, str]]:
         return serialize_portfolio_items(obj.portfolio)

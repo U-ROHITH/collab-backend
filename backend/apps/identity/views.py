@@ -29,6 +29,7 @@ from apps.identity.serializers import (
     PasswordResetInput,
     RefreshInput,
     RegisterInput,
+    SelfDeleteInput,
     SignupCompleteInput,
 )
 
@@ -242,6 +243,13 @@ class MeView(APIView):
         v = data.validated_data
         user = services.update_me(user=request.user, full_name=v.get("fullName"), phone=v.get("phone"))
         return Response(MeOutput(user).data)
+
+    @extend_schema(request=SelfDeleteInput, responses={204: None})
+    def delete(self, request: Request) -> Response:
+        data = SelfDeleteInput(data=request.data or {})
+        data.is_valid(raise_exception=True)
+        services.delete_self_account(user=request.user, reason=data.validated_data.get("reason", ""))
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class SignupCompleteView(APIView):

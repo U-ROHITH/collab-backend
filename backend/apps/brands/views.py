@@ -15,6 +15,7 @@ from apps.brands.serializers import (
     CartAddInput,
     CartItemOutput,
     CheckoutInput,
+    HiddenCreatorsInput,
     ListAddCreatorInput,
     ListDetailOutput,
     ListInput,
@@ -203,8 +204,8 @@ class BrandPublicProfileView(APIView):
             raise NotFound()
 
         data = brand_public(brand)
-        data["location"] = data.get("city") or ""
-        data["about"] = brand.industry or ""
+        data["location"] = brand.location or data.get("city") or ""
+        data["about"] = brand.about or ""
 
         open_campaigns = Campaign.objects.filter(
             brand=brand,
@@ -238,3 +239,36 @@ class BrandPublicProfileView(APIView):
             data["myPitch"] = None
 
         return Response(data)
+
+
+class HiddenCreatorsView(APIView):
+    permission_classes = [IsBrand]
+    throttle_scope = "writes"
+
+    @extend_schema(responses=serializers.ListField(child=serializers.UUIDField()))
+    def get(self, request: Request) -> Response:
+        return Response(services.list_hidden_creator_ids(brand=my_brand(request)))
+
+    @extend_schema(request=HiddenCreatorsInput, responses=serializers.ListField(child=serializers.UUIDField()))
+    def put(self, request: Request) -> Response:
+        data = HiddenCreatorsInput(data=request.data)
+        data.is_valid(raise_exception=True)
+        ids = services.replace_hidden_creators(
+            brand=my_brand(request), creator_ids=data.validated_data["creatorIds"]
+        )
+        return Response(ids)
+
+
+class HiddenCreatorDetailView(APIView):
+    permission_classes = [IsBrand]
+    throttle_scope = "writes"
+
+    @extend_schema(request=None, responses={204: None})
+    def post(self, request: Request, creator_id: UUID) -> Response:
+        services.add_hidden_creator(brand=my_brand(request), creator_id=creator_id)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @extend_schema(responses={204: None})
+    def delete(self, request: Request, creator_id: UUID) -> Response:
+        services.remove_hidden_creator(brand=my_brand(request), creator_id=creator_id)
+        return Response(status=status.HTTP_204_NO_CONTENT)

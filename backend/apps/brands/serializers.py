@@ -32,7 +32,9 @@ class BrandOutput(serializers.ModelSerializer):
     email = serializers.SerializerMethodField()
     phone = serializers.SerializerMethodField()
     about = serializers.CharField(allow_blank=True)
+    location = serializers.CharField(allow_blank=True)
     contactName = serializers.CharField(source="contact_name", allow_blank=True)  # noqa: N815
+    contactRole = serializers.CharField(source="contact_role", allow_blank=True)  # noqa: N815
     legalName = serializers.CharField(source="legal_name")  # noqa: N815
     stateCode = serializers.CharField(source="state_code")  # noqa: N815
     billingAddress = serializers.SerializerMethodField()  # noqa: N815
@@ -69,7 +71,9 @@ class BrandOutput(serializers.ModelSerializer):
             "phone",
             "name",
             "about",
+            "location",
             "contactName",
+            "contactRole",
             "website",
             "industry",
             "instagram",
@@ -148,8 +152,10 @@ class BrandOutput(serializers.ModelSerializer):
 
 class BrandInput(StrictSerializer):
     name = serializers.CharField(max_length=120, required=False)
-    about = serializers.CharField(max_length=2000, required=False, allow_blank=True)
-    contactName = serializers.CharField(max_length=120, required=False, allow_blank=True)  # noqa: N815
+    about = serializers.CharField(max_length=2000, required=False, allow_blank=True, allow_null=True)
+    location = serializers.CharField(max_length=120, required=False, allow_blank=True, allow_null=True)
+    contactName = serializers.CharField(max_length=120, required=False, allow_blank=True, allow_null=True)  # noqa: N815
+    contactRole = serializers.CharField(max_length=80, required=False, allow_blank=True, allow_null=True)  # noqa: N815
     phone = serializers.CharField(max_length=20, required=False, allow_blank=True, allow_null=True)
     email = serializers.EmailField(required=False, allow_blank=True, allow_null=True)
     website = serializers.CharField(max_length=300, required=False, allow_blank=True, allow_null=True)
@@ -224,6 +230,9 @@ class BrandInput(StrictSerializer):
         user = self.context.get("user")
         if user is not None and not getattr(user, "phone", None) and "phone" not in attrs:
             raise serializers.ValidationError({"phone": ["Mobile number is required."]})
+        for text_key in ("about", "location", "contactName", "contactRole"):
+            if text_key in attrs and attrs[text_key] is None:
+                attrs[text_key] = ""
         return attrs
 
 
@@ -290,3 +299,7 @@ class CartAddInput(StrictSerializer):
 
 class CheckoutInput(StrictSerializer):
     usageRights = UsageRightsSerializer()  # noqa: N815
+
+
+class HiddenCreatorsInput(StrictSerializer):
+    creatorIds = serializers.ListField(child=serializers.UUIDField(), max_length=500)  # noqa: N815

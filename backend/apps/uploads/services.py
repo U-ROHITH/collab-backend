@@ -160,6 +160,9 @@ def _attach_profile_image(user: User, upload: Upload) -> None:
                 Brand.objects.filter(owner=user).update(logo_url=upload.public_url)
         elif upload.kind == UploadKind.BRAND_LOGO:
             Brand.objects.filter(owner=user).update(logo_url=upload.public_url)
+            from apps.core.public_cache import invalidate
+
+            invalidate()
         elif upload.kind == UploadKind.GALLERY:
             creator = Creator.objects.select_for_update().get(user=user)
             if creator.media.count() >= settings.GALLERY_MAX_ITEMS:

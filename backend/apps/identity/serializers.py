@@ -116,6 +116,13 @@ class MeUpdateInput(StrictSerializer):
         return attrs
 
 
+class SelfDeleteInput(StrictSerializer):
+    reason = serializers.CharField(max_length=500, required=False, allow_blank=True, allow_null=True, default="")
+
+    def validate_reason(self, value: str | None) -> str:
+        return (value or "").strip()
+
+
 class AuthTokensOutput(serializers.Serializer):
     access = serializers.CharField()
     refresh = serializers.CharField()
