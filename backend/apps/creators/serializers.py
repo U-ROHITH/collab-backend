@@ -419,11 +419,13 @@ def serialize_portfolio_items(raw_items: Any) -> list[dict[str, str]]:
         platform = str(item.get("platform") or "").strip().lower()
         if platform not in PORTFOLIO_PLATFORMS:
             platform = _infer_portfolio_platform(raw_url)
-        out.append({
-            "url": sign_media_url(raw_url) or raw_url,
-            "title": str(item.get("title") or "").strip(),
-            "platform": platform,
-        })
+        out.append(
+            {
+                "url": sign_media_url(raw_url) or raw_url,
+                "title": str(item.get("title") or "").strip(),
+                "platform": platform,
+            }
+        )
     return out
 
 
@@ -523,9 +525,7 @@ class CreatorProfileInput(StrictSerializer):
     repliesWithin = RepliesWithinField(required=False)  # noqa: N815
     dob = serializers.DateField(required=False, allow_null=True)
     dateOfBirth = serializers.DateField(required=False, allow_null=True)  # noqa: N815
-    gender = serializers.ChoiceField(
-        choices=[*GENDER_CHOICES, ""], required=False, allow_blank=True, allow_null=True
-    )
+    gender = serializers.ChoiceField(choices=[*GENDER_CHOICES, ""], required=False, allow_blank=True, allow_null=True)
     phone = serializers.CharField(max_length=20, required=False, allow_blank=True, allow_null=True)
     avatarUrl = serializers.CharField(max_length=2000, required=False, allow_blank=True, allow_null=True)  # noqa: N815
     avatar = serializers.CharField(max_length=2000, required=False, allow_blank=True, allow_null=True)

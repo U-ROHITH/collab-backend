@@ -1,6 +1,7 @@
 from uuid import UUID
 
 from django.conf import settings
+from django.db.models import Prefetch
 from drf_spectacular.utils import extend_schema, inline_serializer
 from rest_framework import serializers, status
 from rest_framework.generics import ListAPIView
@@ -68,7 +69,12 @@ class OrderDetailView(APIView):
 
     @extend_schema(responses=OrderOutput)
     def get(self, request: Request, order_id: UUID) -> Response:
-        return Response(_out(_visible_order(request, order_id), request))
+        order = _visible_order(request, order_id)
+        if getattr(request.user, "role", None) == "creator":
+            from apps.orders.phases import mark_started
+
+            mark_started(order)
+        return Response(_out(order, request))
 
 
 class DeliverablesView(APIView):
@@ -267,7 +273,7 @@ class CreatorEarningsView(APIView):
         )
     )
     def get(self, request: Request) -> Response:
-        from apps.money.models import WithdrawalRequest
+        from apps.money.models import PaymentReceipt, WithdrawalRequest
         from apps.money.serializers import extract_creator_upi
         from apps.orders.models import Order, OrderStatus, PaymentStatus
 
@@ -285,7 +291,7 @@ class CreatorEarningsView(APIView):
             o.id: o
             for o in Order.objects.filter(creator=creator)
             .select_related("brand")
-            .prefetch_related("receipts")
+            .prefetch_related(Prefetch("receipts", queryset=PaymentReceipt.objects.order_by("-created_at")))
             .order_by("-created_at")
         }
 
@@ -329,60 +335,69 @@ class CreatorEarningsView(APIView):
             if item_status in ("pending", "paid"):
                 items.append(base_item)
             if item_status == "paid":
-                history.append({
-                    **base_item,
-                    "type": "mark_sent",
-                    "event": "payout_sent",
-                    "timestamp": p.processed_at or p.updated_at,
-                })
+                history.append(
+                    {
+                        **base_item,
+                        "type": "mark_sent",
+                        "event": "payout_sent",
+                        "timestamp": p.processed_at or p.updated_at,
+                    }
+                )
 
         for order in orders_by_id.values():
             brand_name = order.brand.name if order.brand else ""
             if order.status == OrderStatus.APPROVED and order.id not in covered_order_ids:
-                items.append({
-                    "payoutId": None,
-                    "orderId": str(order.id),
-                    "orderTitle": order.title,
-                    "brandName": brand_name,
-                    "amount": _money(order.creator_payout_paise),
-                    "upiId": (getattr(creator, "upi_id", "") or None),
-                    "utr": None,
-                    "note": None,
-                    "status": "pending",
-                    "sentAt": None,
-                    "createdAt": order.approved_at or order.created_at,
-                })
-            receipt = order.receipts.order_by("-created_at").first()
+                items.append(
+                    {
+                        "payoutId": None,
+                        "orderId": str(order.id),
+                        "orderTitle": order.title,
+                        "brandName": brand_name,
+                        "amount": _money(order.creator_payout_paise),
+                        "upiId": (getattr(creator, "upi_id", "") or None),
+                        "utr": None,
+                        "note": None,
+                        "status": "pending",
+                        "sentAt": None,
+                        "createdAt": order.approved_at or order.created_at,
+                    }
+                )
+            receipts = order.receipts.all()  # prefetched newest first
+            receipt = receipts[0] if receipts else None
             if receipt or order.funded_at:
                 ts = order.funded_at or (receipt.created_at if receipt else order.created_at)
-                history.append({
-                    "type": "mark_paid",
-                    "event": "payment_confirmed",
-                    "status": "paid",
-                    "orderId": str(order.id),
-                    "orderTitle": order.title,
-                    "brandName": brand_name,
-                    "amount": _money(order.creator_payout_paise),
-                    "utr": (receipt.gateway_payment_id if receipt else "") or order.payment_utr or None,
-                    "timestamp": ts,
-                    "createdAt": ts,
-                })
+                history.append(
+                    {
+                        "type": "mark_paid",
+                        "event": "payment_confirmed",
+                        "status": "paid",
+                        "orderId": str(order.id),
+                        "orderTitle": order.title,
+                        "brandName": brand_name,
+                        "amount": _money(order.creator_payout_paise),
+                        "utr": (receipt.gateway_payment_id if receipt else "") or order.payment_utr or None,
+                        "timestamp": ts,
+                        "createdAt": ts,
+                    }
+                )
             if order.payment_status == PaymentStatus.REFUNDED or order.refunded_at:
                 ts = order.refunded_at or order.updated_at
                 amt = order.refund_amount_paise if order.refund_amount_paise is not None else order.creator_payout_paise
-                history.append({
-                    "type": "refund",
-                    "event": "order_refunded",
-                    "status": "refunded",
-                    "orderId": str(order.id),
-                    "orderTitle": order.title,
-                    "brandName": brand_name,
-                    "amount": _money(amt),
-                    "utr": order.refund_utr or None,
-                    "note": order.refund_note or None,
-                    "timestamp": ts,
-                    "createdAt": ts,
-                })
+                history.append(
+                    {
+                        "type": "refund",
+                        "event": "order_refunded",
+                        "status": "refunded",
+                        "orderId": str(order.id),
+                        "orderTitle": order.title,
+                        "brandName": brand_name,
+                        "amount": _money(amt),
+                        "utr": order.refund_utr or None,
+                        "note": order.refund_note or None,
+                        "timestamp": ts,
+                        "createdAt": ts,
+                    }
+                )
 
         history.sort(key=lambda entry: entry["timestamp"], reverse=True)  # type: ignore[arg-type, return-value]
 

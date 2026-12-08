@@ -140,32 +140,36 @@ def _extract_social_accounts(c: Any) -> list[dict[str, Any]]:
             or (c.follower_count if platform == c.primary_platform else 0)
         )
         url = str(handle) if str(handle).startswith("http") else f"https://{platform}.com/{handle}"
-        accounts.append({
-            "platform": platform,
-            "handle": str(handle),
-            "url": url,
-            "followers": followers,
-            "followersCount": followers,
-            "engagementRate": st.get("engagementRate"),
-            "avgViews": st.get("avgViews"),
-            "verified": c.verified if platform == c.primary_platform else False,
-        })
+        accounts.append(
+            {
+                "platform": platform,
+                "handle": str(handle),
+                "url": url,
+                "followers": followers,
+                "followersCount": followers,
+                "engagementRate": st.get("engagementRate"),
+                "avgViews": st.get("avgViews"),
+                "verified": c.verified if platform == c.primary_platform else False,
+            }
+        )
         seen_platforms.add(platform)
 
     for platform, st in stats.items():
         if platform in seen_platforms or not isinstance(st, dict):
             continue
         followers = st.get("followersCount") or st.get("followers") or 0
-        accounts.append({
-            "platform": platform,
-            "handle": "",
-            "url": "",
-            "followers": followers,
-            "followersCount": followers,
-            "engagementRate": st.get("engagementRate"),
-            "avgViews": st.get("avgViews"),
-            "verified": c.verified if platform == c.primary_platform else False,
-        })
+        accounts.append(
+            {
+                "platform": platform,
+                "handle": "",
+                "url": "",
+                "followers": followers,
+                "followersCount": followers,
+                "engagementRate": st.get("engagementRate"),
+                "avgViews": st.get("avgViews"),
+                "verified": c.verified if platform == c.primary_platform else False,
+            }
+        )
         seen_platforms.add(platform)
 
     return accounts
@@ -499,38 +503,42 @@ class AdminVerificationDetailOutput(serializers.ModelSerializer):
         if k and k.id_document:
             up = k.id_document
             url = _signed_url_for_upload(up)
-            docs.append({
-                "id": str(up.id),
-                "uploadId": str(up.id),
-                "type": k.id_type or "id_document",
-                "kind": "id_document",
-                "name": getattr(up, "original_filename", "") or f"{k.id_type or 'id_document'}.pdf",
-                "fileName": getattr(up, "original_filename", "") or f"{k.id_type or 'id_document'}.pdf",
-                "url": url,
-                "downloadUrl": url,
-                "contentType": getattr(up, "content_type", "")
-                or getattr(up, "declared_content_type", "application/pdf"),
-                "size": getattr(up, "size_bytes", 0) or getattr(up, "declared_size", 0),
-            })
+            docs.append(
+                {
+                    "id": str(up.id),
+                    "uploadId": str(up.id),
+                    "type": k.id_type or "id_document",
+                    "kind": "id_document",
+                    "name": getattr(up, "original_filename", "") or f"{k.id_type or 'id_document'}.pdf",
+                    "fileName": getattr(up, "original_filename", "") or f"{k.id_type or 'id_document'}.pdf",
+                    "url": url,
+                    "downloadUrl": url,
+                    "contentType": getattr(up, "content_type", "")
+                    or getattr(up, "declared_content_type", "application/pdf"),
+                    "size": getattr(up, "size_bytes", 0) or getattr(up, "declared_size", 0),
+                }
+            )
         from apps.uploads.models import Upload, UploadKind
 
         exclude_ids = [k.id_document_id] if (k and k.id_document_id) else []
         other_uploads = Upload.objects.filter(owner=obj.user, kind=UploadKind.KYC_DOCUMENT).exclude(id__in=exclude_ids)
         for up in other_uploads:
             url = _signed_url_for_upload(up)
-            docs.append({
-                "id": str(up.id),
-                "uploadId": str(up.id),
-                "type": "kyc_document",
-                "kind": "kyc_document",
-                "name": getattr(up, "original_filename", "") or "kyc_document.pdf",
-                "fileName": getattr(up, "original_filename", "") or "kyc_document.pdf",
-                "url": url,
-                "downloadUrl": url,
-                "contentType": getattr(up, "content_type", "")
-                or getattr(up, "declared_content_type", "application/pdf"),
-                "size": getattr(up, "size_bytes", 0) or getattr(up, "declared_size", 0),
-            })
+            docs.append(
+                {
+                    "id": str(up.id),
+                    "uploadId": str(up.id),
+                    "type": "kyc_document",
+                    "kind": "kyc_document",
+                    "name": getattr(up, "original_filename", "") or "kyc_document.pdf",
+                    "fileName": getattr(up, "original_filename", "") or "kyc_document.pdf",
+                    "url": url,
+                    "downloadUrl": url,
+                    "contentType": getattr(up, "content_type", "")
+                    or getattr(up, "declared_content_type", "application/pdf"),
+                    "size": getattr(up, "size_bytes", 0) or getattr(up, "declared_size", 0),
+                }
+            )
         return docs
 
 

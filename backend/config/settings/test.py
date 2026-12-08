@@ -27,4 +27,3 @@ CAMPAIGN_MODERATION_ENFORCED = False
 RAZORPAY_KEY_ID = "rzp_test_collabmarketplace"
 RAZORPAY_KEY_SECRET = "test_secret_collab"
 RAZORPAY_WEBHOOK_SECRET = "test_webhook_secret"
-

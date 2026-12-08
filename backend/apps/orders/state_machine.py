@@ -141,4 +141,3 @@ def restore_order_status(order: Order, target_status: str) -> None:
     """Restore order status after dispute resolution without money movement."""
     order.status = target_status
     order.version += 1
-

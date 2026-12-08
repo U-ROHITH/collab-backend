@@ -92,9 +92,7 @@ class SignedMediaView(APIView):
 
         redirect_url = target
         upload = (
-            Upload.objects.filter(public_url=target, status=UploadStatus.READY)
-            .only("bucket", "storage_key")
-            .first()
+            Upload.objects.filter(public_url=target, status=UploadStatus.READY).only("bucket", "storage_key").first()
         )
         if upload and upload.bucket and upload.storage_key:
             try:

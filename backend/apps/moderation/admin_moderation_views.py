@@ -1,6 +1,7 @@
 from uuid import UUID
 
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework.request import Request
@@ -11,6 +12,8 @@ from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, Ou
 from apps.campaigns.models import Bid, BidStatus, Campaign, ModerationStatus
 from apps.core.audit import record_audit
 from apps.core.exceptions import Conflict, NotFound
+from apps.core.query import count_by
+from apps.creators.services import recount_rating
 from apps.identity.models import AdminRole, User, UserStatus
 from apps.identity.permissions import RequireAdminRoles
 from apps.moderation.models import (
@@ -61,13 +64,14 @@ class AdminAbuseReportListView(APIView):
     def get(self, request: Request) -> Response:
         base_qs = AbuseReport.objects.select_related("reporter", "target_user")
 
-        counts = {
-            "pending": base_qs.filter(status=AbuseReportStatus.PENDING).count(),
-            "investigating": base_qs.filter(status=AbuseReportStatus.INVESTIGATING).count(),
-            "actioned": base_qs.filter(status=AbuseReportStatus.ACTIONED).count(),
-            "dismissed": base_qs.filter(status=AbuseReportStatus.DISMISSED).count(),
-            "total": base_qs.count(),
-        }
+        counts = count_by(
+            base_qs,
+            pending=Q(status=AbuseReportStatus.PENDING),
+            investigating=Q(status=AbuseReportStatus.INVESTIGATING),
+            actioned=Q(status=AbuseReportStatus.ACTIONED),
+            dismissed=Q(status=AbuseReportStatus.DISMISSED),
+            total=None,
+        )
 
         qs = base_qs
         status_param = request.query_params.get("status")
@@ -162,12 +166,7 @@ class AdminAbuseReportRemoveView(APIView):
                     rev.status = ReviewStatus.REMOVED
                     rev.flag_reason = f"Removed via abuse report: {reason}"
                     rev.save(update_fields=["status", "flag_reason", "updated_at"])
-                    # Recalculate rating
-                    c = rev.creator
-                    visible_reviews = Review.objects.filter(creator=c, status=ReviewStatus.VISIBLE)
-                    c.rating_count = visible_reviews.count()
-                    c.rating_sum = sum(r.stars for r in visible_reviews)
-                    c.save(update_fields=["rating_count", "rating_sum", "updated_at"])
+                    recount_rating(rev.creator_id)
 
             report.status = AbuseReportStatus.ACTIONED
             report.action_taken = "content_removed"
@@ -412,13 +411,14 @@ class AdminBidAlertListView(APIView):
     def get(self, request: Request) -> Response:
         base_qs = BidAlert.objects.select_related("campaign").prefetch_related("bids")
 
-        counts = {
-            "pending": base_qs.filter(status=BidAlertStatus.PENDING).count(),
-            "frozen": base_qs.filter(status=BidAlertStatus.FROZEN).count(),
-            "dismissed": base_qs.filter(status=BidAlertStatus.DISMISSED).count(),
-            "actioned": base_qs.filter(status=BidAlertStatus.ACTIONED).count(),
-            "total": base_qs.count(),
-        }
+        counts = count_by(
+            base_qs,
+            pending=Q(status=BidAlertStatus.PENDING),
+            frozen=Q(status=BidAlertStatus.FROZEN),
+            dismissed=Q(status=BidAlertStatus.DISMISSED),
+            actioned=Q(status=BidAlertStatus.ACTIONED),
+            total=None,
+        )
 
         qs = base_qs
         status_param = request.query_params.get("status")
@@ -701,12 +701,13 @@ class AdminReviewListView(APIView):
             except (ValueError, TypeError):
                 base_qs = base_qs.none()
 
-        counts = {
-            "visible": base_qs.filter(status=ReviewStatus.VISIBLE).count(),
-            "flagged": base_qs.filter(status=ReviewStatus.FLAGGED).count(),
-            "removed": base_qs.filter(status=ReviewStatus.REMOVED).count(),
-            "total": base_qs.count(),
-        }
+        counts = count_by(
+            base_qs,
+            visible=Q(status=ReviewStatus.VISIBLE),
+            flagged=Q(status=ReviewStatus.FLAGGED),
+            removed=Q(status=ReviewStatus.REMOVED),
+            total=None,
+        )
 
         qs = base_qs
         status_param = request.query_params.get("status")
@@ -759,10 +760,7 @@ class AdminReviewDeleteView(APIView):
 
         with transaction.atomic():
             review = (
-                Review.objects.select_for_update(of=("self",))
-                .select_related("creator", "brand")
-                .filter(pk=id)
-                .first()
+                Review.objects.select_for_update(of=("self",)).select_related("creator", "brand").filter(pk=id).first()
             )
             if review is None:
                 raise NotFound("Review not found.")
@@ -771,18 +769,13 @@ class AdminReviewDeleteView(APIView):
             review.flag_reason = reason
             review.save(update_fields=["status", "flag_reason", "updated_at"])
 
-            # Recalculate creator rating from visible reviews
-            creator = review.creator
-            visible_reviews = Review.objects.filter(creator=creator, status=ReviewStatus.VISIBLE)
-            creator.rating_count = visible_reviews.count()
-            creator.rating_sum = sum(r.stars for r in visible_reviews)
-            creator.save(update_fields=["rating_count", "rating_sum", "updated_at"])
+            recount_rating(review.creator_id)
 
             audit = record_audit(
                 admin=request.user,
                 action="review.delete",
                 target=review,
-                detail={"reason": reason, "creatorId": str(creator.id)},
+                detail={"reason": reason, "creatorId": str(review.creator_id)},
             )
 
             return Response(
@@ -807,10 +800,7 @@ class AdminReviewKeepView(APIView):
 
         with transaction.atomic():
             review = (
-                Review.objects.select_for_update(of=("self",))
-                .select_related("creator", "brand")
-                .filter(pk=id)
-                .first()
+                Review.objects.select_for_update(of=("self",)).select_related("creator", "brand").filter(pk=id).first()
             )
             if review is None:
                 raise NotFound("Review not found.")
@@ -819,18 +809,13 @@ class AdminReviewKeepView(APIView):
             review.flag_reason = ""
             review.save(update_fields=["status", "flag_reason", "updated_at"])
 
-            # Recalculate creator rating
-            creator = review.creator
-            visible_reviews = Review.objects.filter(creator=creator, status=ReviewStatus.VISIBLE)
-            creator.rating_count = visible_reviews.count()
-            creator.rating_sum = sum(r.stars for r in visible_reviews)
-            creator.save(update_fields=["rating_count", "rating_sum", "updated_at"])
+            recount_rating(review.creator_id)
 
             audit = record_audit(
                 admin=request.user,
                 action="review.keep",
                 target=review,
-                detail={"note": note, "creatorId": str(creator.id)},
+                detail={"note": note, "creatorId": str(review.creator_id)},
             )
 
             return Response(
@@ -839,4 +824,3 @@ class AdminReviewKeepView(APIView):
                     "audit": audit,
                 }
             )
-

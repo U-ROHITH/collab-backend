@@ -1,3 +1,4 @@
+from typing import Any
 from uuid import UUID
 
 from django.db import transaction
@@ -8,6 +9,7 @@ from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.core.admin_lists import load_suspensions, reports_count
 from apps.core.audit import record_audit
 from apps.core.exceptions import Conflict, DomainError, NotFound
 from apps.creators.admin_serializers import (
@@ -29,6 +31,25 @@ from apps.kyc.models import KycStatus
 from apps.moderation.models import AbuseReport
 
 VALID_BADGES = {"Verified Pro", "Top rated", "Rising"}
+
+
+def _list_context(rows: list[Creator]) -> dict[str, Any]:
+    return {"suspensions": load_suspensions(c.user for c in rows)}
+
+
+def _free_category_slug(name: str, exclude_pk: Any = None) -> str:
+    """First free slug among base, base-1, base-2, ... in one query (the old loop asked once per taken slug)."""
+    base = slugify(name) or name.lower()
+    taken_qs = Category.objects.filter(Q(slug=base) | Q(slug__startswith=f"{base}-"))
+    if exclude_pk is not None:
+        taken_qs = taken_qs.exclude(pk=exclude_pk)
+    taken = set(taken_qs.values_list("slug", flat=True))
+    if base not in taken:
+        return base
+    n = 1
+    while f"{base}-{n}" in taken:  # in-memory set: O(1) per probe, no queries
+        n += 1
+    return f"{base}-{n}"
 
 
 @extend_schema(tags=["Admin - Users"])
@@ -122,8 +143,8 @@ class AdminCreatorListView(APIView):
                 pass
 
         total_matching = qs.count()
-        items = list(qs.order_by("-created_at")[:limit])
-        serialized_data = AdminCreatorListOutput(items, many=True).data
+        items = list(qs.annotate(reports_count=reports_count("creator")).order_by("-created_at")[:limit])
+        serialized_data = AdminCreatorListOutput(items, many=True, context=_list_context(items)).data
 
         return Response(
             {
@@ -306,12 +327,7 @@ class AdminCategoryListView(APIView):
         if Category.objects.filter(name__iexact=name).exists():
             raise Conflict("A category with this name already exists.", code="CATEGORY_EXISTS")
 
-        slug = slugify(name) or name.lower()
-        base_slug = slug
-        counter = 1
-        while Category.objects.filter(slug=slug).exists():
-            slug = f"{base_slug}-{counter}"
-            counter += 1
+        slug = _free_category_slug(name)
 
         with transaction.atomic():
             cat = Category.objects.create(
@@ -353,7 +369,7 @@ class AdminCategoryDetailView(APIView):
                 if Category.objects.filter(name__iexact=new_name).exclude(pk=cat.pk).exists():
                     raise Conflict("A category with this name already exists.", code="CATEGORY_EXISTS")
                 cat.name = new_name
-                cat.slug = slugify(new_name) or new_name.lower()
+                cat.slug = _free_category_slug(new_name, exclude_pk=cat.pk)
 
             if "description" in data:
                 cat.description = data["description"]
@@ -444,10 +460,13 @@ class AdminFeaturedCreatorsView(APIView):
             .order_by("-rating_sum", "-created_at")[:50]
         )
 
+        featured_rows = list(featured.annotate(reports_count=reports_count("creator")))
+        eligible_rows = list(eligible.annotate(reports_count=reports_count("creator")))
+        context = _list_context(featured_rows + eligible_rows)
         return Response(
             {
-                "featured": AdminCreatorListOutput(featured, many=True).data,
-                "eligible": AdminCreatorListOutput(eligible, many=True).data,
+                "featured": AdminCreatorListOutput(featured_rows, many=True, context=context).data,
+                "eligible": AdminCreatorListOutput(eligible_rows, many=True, context=context).data,
             }
         )
 
@@ -466,9 +485,7 @@ class AdminFeaturedOrderView(APIView):
 
         with transaction.atomic():
             # Unfeature creators not in new list
-            Creator.objects.filter(featured=True).exclude(pk__in=creator_ids).update(
-                featured=False, featured_order=0
-            )
+            Creator.objects.filter(featured=True).exclude(pk__in=creator_ids).update(featured=False, featured_order=0)
 
             # Set new order
             for index, cid in enumerate(creator_ids):
@@ -482,8 +499,6 @@ class AdminFeaturedOrderView(APIView):
             )
 
         updated_featured = (
-            Creator.objects.select_related("user", "user__kyc")
-            .filter(pk__in=creator_ids)
-            .order_by("featured_order")
+            Creator.objects.select_related("user", "user__kyc").filter(pk__in=creator_ids).order_by("featured_order")
         )
         return Response(AdminCreatorListOutput(updated_featured, many=True).data)

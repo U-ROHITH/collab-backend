@@ -4,6 +4,7 @@ from typing import Any
 from uuid import UUID
 
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import serializers
@@ -13,6 +14,7 @@ from rest_framework.views import APIView
 
 from apps.core.audit import record_audit
 from apps.core.exceptions import Conflict, NotFound
+from apps.core.query import count_by
 from apps.identity.models import AdminRole
 from apps.identity.permissions import RequireAdminRoles
 from apps.kyc.admin_serializers import (
@@ -74,15 +76,16 @@ class AdminVerificationListView(APIView):
 
         # Meta counts
         all_qs = VerificationRequest.objects.all()
-        counts = {
-            "total": all_qs.count(),
-            "pending": all_qs.filter(status=VerificationStatus.PENDING).count(),
-            "approved": all_qs.filter(status=VerificationStatus.APPROVED).count(),
-            "rejected": all_qs.filter(status=VerificationStatus.REJECTED).count(),
-            "info_requested": all_qs.filter(status=VerificationStatus.INFO_REQUESTED).count(),
-            "creator": all_qs.filter(kind=VerificationKind.CREATOR).count(),
-            "brand": all_qs.filter(kind=VerificationKind.BRAND).count(),
-        }
+        counts = count_by(
+            all_qs,
+            total=None,
+            pending=Q(status=VerificationStatus.PENDING),
+            approved=Q(status=VerificationStatus.APPROVED),
+            rejected=Q(status=VerificationStatus.REJECTED),
+            info_requested=Q(status=VerificationStatus.INFO_REQUESTED),
+            creator=Q(kind=VerificationKind.CREATOR),
+            brand=Q(kind=VerificationKind.BRAND),
+        )
 
         # Pagination limit
         try:

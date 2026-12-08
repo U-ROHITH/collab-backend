@@ -45,6 +45,7 @@ class MeOutput(serializers.ModelSerializer):
     profileId = serializers.SerializerMethodField()  # noqa: N815
     kycStatus = serializers.SerializerMethodField()  # noqa: N815
     hasPassword = serializers.SerializerMethodField()  # noqa: N815
+    mustChangePassword = serializers.BooleanField(source="must_change_password", read_only=True)  # noqa: N815
     # The same picture (creator photo or brand logo) under every name the frontend reads.
     avatarUrl = serializers.SerializerMethodField(method_name="get_picture")  # noqa: N815
     avatar_url = serializers.SerializerMethodField(method_name="get_picture")
@@ -64,6 +65,7 @@ class MeOutput(serializers.ModelSerializer):
             "profileId",
             "kycStatus",
             "hasPassword",
+            "mustChangePassword",
             "avatarUrl",
             "avatar_url",
             "avatar",
@@ -281,6 +283,7 @@ class AdminLoginInput(StrictSerializer):
 
 class AdminLoginOutput(serializers.Serializer):
     mfaRequired = serializers.BooleanField()  # noqa: N815
+    mfaSetupRequired = serializers.BooleanField()  # noqa: N815  true: call /mfa/setup/ with mfaToken first
     mfaToken = serializers.CharField(allow_null=True)  # noqa: N815
     user = AdminUserOutput()
 
@@ -305,3 +308,17 @@ class AdminAuthTokensOutput(serializers.Serializer):
 
 class AdminLogoutInput(StrictSerializer):
     refresh = serializers.CharField(required=False, allow_blank=True)
+
+
+class PasswordSetFromInviteInput(StrictSerializer):
+    """POST /v1/auth/password/set/: the token from an admin's set-password invite."""
+
+    token = serializers.CharField(max_length=1024)
+    password = serializers.CharField(max_length=128, write_only=True, trim_whitespace=False)
+    confirmPassword = serializers.CharField(max_length=128, write_only=True, trim_whitespace=False)  # noqa: N815
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        from apps.identity.admin_accounts import user_for_invite_token
+
+        check_new_password(attrs, user_for_invite_token(attrs["token"]), required=True)
+        return attrs

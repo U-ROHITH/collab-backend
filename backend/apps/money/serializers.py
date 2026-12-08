@@ -42,6 +42,7 @@ def extract_creator_upi(obj: WithdrawalRequest) -> str | None:
 class PaymentCheckoutInput(StrictSerializer):
     orderId = serializers.UUIDField(required=False)  # noqa: N815
     packageId = serializers.UUIDField(required=False)  # noqa: N815
+    # Accepted for older clients; the cart is checked out whenever neither orderId nor packageId is given.
     cart = serializers.BooleanField(required=False, default=False)
     currency = serializers.ChoiceField(choices=["INR"], required=False, default="INR")  # order amounts are INR paise
     usageRights = UsageRightsSerializer(required=False)  # noqa: N815  required for packageId / cart

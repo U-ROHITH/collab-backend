@@ -5,6 +5,7 @@ from apps.creators import admin_views as creator_admin_views
 from apps.identity import admin_account_views
 
 urlpatterns = [
+    path("", admin_account_views.AdminCreateAccountView.as_view(), name="admin_user_create"),
     # User Account Actions
     path(
         "<uuid:user_id>/suspend/",

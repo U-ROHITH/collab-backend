@@ -154,9 +154,11 @@ def approve(*, actor: User, order_id: UUID) -> Order:
         # Brand approval puts payout in pending queue; it never auto-releases or marks paid/sent.
         if order.creator_payout_paise > 0:
             wallet, _ = CreatorWallet.objects.select_for_update().get_or_create(creator=order.creator)
-            already_queued = WithdrawalRequest.objects.filter(
-                creator=order.creator
-            ).filter(Q(order=order) | Q(payout_details__orderId=str(order.id))).exists()
+            already_queued = (
+                WithdrawalRequest.objects.filter(creator=order.creator)
+                .filter(Q(order=order) | Q(payout_details__orderId=str(order.id)))
+                .exists()
+            )
             if not already_queued:
                 details: dict[str, Any] = {"orderId": str(order.id)}
                 if getattr(order.creator, "upi_id", ""):

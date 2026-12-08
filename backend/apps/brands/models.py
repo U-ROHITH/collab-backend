@@ -79,6 +79,4 @@ class BrandHiddenCreator(BaseModel):
 
     class Meta:
         ordering = ("-created_at", "-id")
-        constraints = [
-            models.UniqueConstraint(fields=["brand", "creator"], name="uniq_hidden_creator_per_brand")
-        ]
+        constraints = [models.UniqueConstraint(fields=["brand", "creator"], name="uniq_hidden_creator_per_brand")]

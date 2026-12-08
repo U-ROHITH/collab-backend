@@ -52,4 +52,3 @@ class AbuseReportCreateView(APIView):
         )
 
         return Response(AbuseReportOutput(report).data, status=status.HTTP_201_CREATED)
-

@@ -8,11 +8,7 @@ from apps.pitches.models import Pitch
 
 
 def pitches_for_creator(creator_id: UUID) -> QuerySet[Pitch]:
-    return (
-        Pitch.objects.filter(creator_id=creator_id)
-        .select_related("brand", "campaign")
-        .order_by("-created_at")
-    )
+    return Pitch.objects.filter(creator_id=creator_id).select_related("brand", "campaign").order_by("-created_at")
 
 
 def pitches_for_brand(brand_id: UUID, params: dict[str, Any]) -> QuerySet[Pitch]:

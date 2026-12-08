@@ -67,9 +67,7 @@ class Order(BaseModel):
     cancelled_at = models.DateTimeField(null=True, blank=True)
     released_at = models.DateTimeField(null=True, blank=True)
     refunded_at = models.DateTimeField(null=True, blank=True)
-    payment_status = models.CharField(
-        max_length=16, choices=PaymentStatus.choices, default=PaymentStatus.UNPAID
-    )
+    payment_status = models.CharField(max_length=16, choices=PaymentStatus.choices, default=PaymentStatus.UNPAID)
     payment_utr = models.CharField(max_length=64, blank=True, default="")
     payment_claimed_amount_paise = models.BigIntegerField(null=True, blank=True)
     payment_claimed_at = models.DateTimeField(null=True, blank=True)
@@ -157,9 +155,7 @@ class DisputeKind(models.TextChoices):
 class Dispute(BaseModel):
     order = models.ForeignKey(Order, on_delete=models.PROTECT, related_name="disputes")
     opened_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
-    kind = models.CharField(
-        max_length=32, choices=DisputeKind.choices, default=DisputeKind.DISPUTE, db_index=True
-    )
+    kind = models.CharField(max_length=32, choices=DisputeKind.choices, default=DisputeKind.DISPUTE, db_index=True)
     reason = models.TextField(max_length=4000)
     evidence_upload_ids = models.JSONField(default=list, blank=True)
     sla_due_at = models.DateTimeField(null=True, blank=True)
@@ -205,9 +201,7 @@ class Review(BaseModel):
     creator = models.ForeignKey("creators.Creator", on_delete=models.PROTECT, related_name="reviews")
     stars = models.PositiveSmallIntegerField()
     text = models.TextField(max_length=2000, blank=True)
-    status = models.CharField(
-        max_length=16, choices=ReviewStatus.choices, default=ReviewStatus.VISIBLE, db_index=True
-    )
+    status = models.CharField(max_length=16, choices=ReviewStatus.choices, default=ReviewStatus.VISIBLE, db_index=True)
     flag_reason = models.CharField(max_length=255, blank=True, default="")
 
     class Meta:

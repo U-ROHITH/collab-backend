@@ -1,6 +1,5 @@
 import hashlib
 import hmac
-import json
 import logging
 import re
 import secrets
@@ -385,7 +384,8 @@ def _set_password_everywhere(user: User, password: str, *, action: str) -> None:
     with transaction.atomic():
         locked = User.objects.select_for_update().get(pk=user.pk)
         locked.set_password(password)
-        locked.save(update_fields=["password", "updated_at"])
+        locked.must_change_password = False
+        locked.save(update_fields=["password", "must_change_password", "updated_at"])
         revoke_all_sessions(locked)
         AuditLog.objects.create(actor=locked, action=action, entity_type="user", entity_id=str(locked.pk), metadata={})
     user.password = locked.password
@@ -580,26 +580,35 @@ def record_audit(
     return {"id": str(log.id), "hash": log.hash}
 
 
+AUDIT_VERIFY_CHUNK = 5000
+
+
 def verify_audit_chain() -> tuple[bool, int, str | None]:
-    """Verify cryptographic integrity of the append-only AuditLog SHA-256 chain."""
-    logs = list(AuditLog.objects.order_by("created_at", "id"))
-    prev_hash = ""
-    for log in logs:
-        if log.prev_hash != prev_hash:
-            return False, len(logs), str(log.id)
-        payload = (
-            f"{prev_hash}:"
-            f"{log.id}:"
-            f"{log.created_at.isoformat() if log.created_at else ''}:"
-            f"{log.actor_id or ''}:"
-            f"{log.action}:{log.entity_type}:{log.entity_id}:"
-            f"{json.dumps(log.metadata, sort_keys=True)}"
+    """Verify the append-only AuditLog SHA-256 chain.
+
+    Streams plain tuples in keyset-paginated chunks (no model instances, memory bounded by one chunk): the
+    transaction pooler rules out server-side cursors, and OFFSET paging would rescan the table on every page.
+    """
+    from apps.identity.models import audit_hash
+
+    cols = ("id", "created_at", "actor_id", "action", "entity_type", "entity_id", "metadata", "hash", "prev_hash")
+    base = AuditLog.objects.order_by("created_at", "id").values_list(*cols)
+    prev_hash, seen, after = "", 0, None
+    while True:
+        qs = (
+            base if after is None else base.filter(Q(created_at__gt=after[0]) | Q(created_at=after[0], id__gt=after[1]))
         )
-        expected_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-        if log.hash != expected_hash:
-            return False, len(logs), str(log.id)
-        prev_hash = log.hash
-    return True, len(logs), None
+        rows = list(qs[:AUDIT_VERIFY_CHUNK])
+        for pk, created_at, actor_id, action, e_type, e_id, metadata, row_hash, row_prev in rows:
+            if row_prev != prev_hash or row_hash != audit_hash(
+                prev_hash, pk, created_at, actor_id, action, e_type, e_id, metadata
+            ):
+                return False, AuditLog.objects.count(), str(pk)
+            prev_hash = row_hash
+        seen += len(rows)
+        if len(rows) < AUDIT_VERIFY_CHUNK:
+            return True, seen, None
+        after = (rows[-1][1], rows[-1][0])
 
 
 MFA_CHALLENGE_TIMEOUT_SECONDS = 600  # 10 minutes
@@ -652,15 +661,16 @@ def login_admin(*, email: str, password: str, ip: str | None = None) -> dict[str
 
     from django_otp.plugins.otp_totp.models import TOTPDevice
 
-    device = TOTPDevice.objects.filter(user=user, confirmed=True).first()
-    if not device:
-        device = TOTPDevice.objects.create(user=user, name="default", confirmed=True)
+    # No authenticator yet: the console sends the admin through /mfa/setup/ with this same mfaToken.
+    # (A device must never be created here: its secret would be shown to nobody, locking the admin out.)
+    setup_required = not TOTPDevice.objects.filter(user=user, confirmed=True).exists()
 
     mfa_token = create_admin_mfa_token(user)
     record_audit(admin=user, action="admin.login_mfa_prompted", target=user, detail={"email": user.email, "ip": ip})
 
     return {
         "mfaRequired": True,
+        "mfaSetupRequired": setup_required,
         "mfaToken": mfa_token,
         "user": user,
     }
@@ -692,12 +702,20 @@ def verify_admin_mfa(
     from django_otp.plugins.otp_totp.models import TOTPDevice
 
     device = TOTPDevice.objects.filter(user=user, confirmed=True).first()
-    if not device or not device.verify_token(code):
+    if device is None:
+        raise Conflict("Set up your authenticator app first.", code="MFA_SETUP_REQUIRED")
+    if not device.verify_token(code):
         record_audit(admin=user, action="admin.mfa_failed", target=user, detail={"ip": ip})
         raise OtpInvalid("Invalid or expired 2FA code.")
 
+    return complete_admin_login(user, ip=ip, method="totp")
+
+
+def complete_admin_login(user: User, *, ip: str | None, method: str) -> AuthResult:
+    """Issue aal2 tokens after the second factor passed, and stamp lastLoginAt for the team list."""
+    User.objects.filter(pk=user.pk).update(last_login=timezone.now())
     tokens = issue_admin_tokens(user)
-    record_audit(admin=user, action="admin.login", target=user, detail={"mfa_method": "totp", "ip": ip})
+    record_audit(admin=user, action="admin.login", target=user, detail={"mfa_method": method, "ip": ip})
     return tokens
 
 
@@ -729,6 +747,8 @@ def admin_set_password(
 
     with transaction.atomic():
         locked = User.objects.select_for_update().get(pk=target_user.pk)
+        if locked.role == Role.ADMIN or locked.is_staff:
+            raise Forbidden("Admin passwords can't be reset by another admin.", code="ADMIN_ACCOUNT_PROTECTED")
         locked.set_password(password)
         locked.save(update_fields=["password", "updated_at"])
         revoke_all_sessions(locked)
@@ -771,6 +791,9 @@ def anonymise_user(
     with transaction.atomic():
         locked = User.objects.select_for_update().get(pk=user.pk)
         old_email, old_phone = locked.email, locked.phone
+        from apps.identity.admin_accounts import remember_deleted_identity
+
+        remember_deleted_identity(locked)
         revoke_all_sessions(locked)
 
         if old_email:
@@ -989,6 +1012,9 @@ def delete_user_completely(*, user: User, write_audit: bool = True) -> None:
             AuditLog.objects.create(
                 actor=None, action="user.erased", entity_type="user", entity_id=str(user.pk), metadata={}
             )
+        from apps.identity.admin_accounts import remember_deleted_identity
+
+        remember_deleted_identity(user)
         user.delete()  # notifications, uploads and the rest cascade
 
 
@@ -1014,9 +1040,7 @@ def _assert_no_open_obligations(user: User) -> tuple[Any | None, Any | None]:
     brand = Brand.objects.filter(owner=user).only("id").first()
 
     if creator is not None:
-        open_order = (
-            Order.objects.filter(creator=creator, status__in=open_order_statuses).only("id", "status").first()
-        )
+        open_order = Order.objects.filter(creator=creator, status__in=open_order_statuses).only("id", "status").first()
         if open_order is not None:
             raise Conflict(
                 f"Cannot delete user with open order {open_order.id} ({open_order.status}).",
@@ -1098,6 +1122,7 @@ def super_admin_delete_user(
     idempotency_key: str = "",
 ) -> None:
     """Super-admin user deletion with obligation guard, session revocation, and idempotent auditing."""
+
     def _already_deleted() -> bool:
         if AuditLog.objects.filter(
             entity_type="user",
@@ -1126,8 +1151,8 @@ def super_admin_delete_user(
         if locked.status == UserStatus.DEACTIVATED and _already_deleted():
             return
 
-        if locked.is_superuser:
-            raise Forbidden("Administrator accounts cannot be deleted here.", code="ADMIN_ACCOUNT_PROTECTED")
+        if locked.is_superuser or locked.role not in (Role.CREATOR, Role.BRAND):
+            raise Forbidden("Only creator and brand accounts can be deleted here.", code="ADMIN_ACCOUNT_PROTECTED")
         if locked.pk == admin.pk:
             raise Conflict("You cannot delete your own account.", code="SELF_DELETE_FORBIDDEN")
 

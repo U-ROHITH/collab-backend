@@ -58,9 +58,7 @@ def create_pitch(
 
     cooldown_days = _cooldown_days()
     latest_declined = (
-        Pitch.objects.filter(creator=creator, brand=brand, status=PitchStatus.DECLINED)
-        .order_by("-declined_at")
-        .first()
+        Pitch.objects.filter(creator=creator, brand=brand, status=PitchStatus.DECLINED).order_by("-declined_at").first()
     )
     if latest_declined and latest_declined.declined_at:
         retry_at = latest_declined.declined_at + timedelta(days=cooldown_days)

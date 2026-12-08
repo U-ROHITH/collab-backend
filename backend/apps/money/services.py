@@ -73,8 +73,6 @@ def initiate_checkout(
     actor: User,
     order_id: UUID | None = None,
     package_id: UUID | None = None,
-    cart: bool = False,
-    items: list[dict[str, Any]] | None = None,
     currency: str = "INR",
     usage_rights: dict[str, Any] | None = None,
 ) -> tuple[PaymentSession, list[Order]]:

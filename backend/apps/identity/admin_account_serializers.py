@@ -3,6 +3,7 @@ from typing import Any
 from rest_framework import serializers
 
 from apps.core.serializers import StrictSerializer
+from apps.identity.models import Role, User
 from apps.identity.serializers import check_new_password
 from apps.kyc.admin_serializers import AdminAuditOutput
 
@@ -113,3 +114,67 @@ class AdminPasswordResetResult(serializers.Serializer):
     expiresInMinutes = serializers.IntegerField()  # noqa: N815
     audit = AdminAuditOutput()
 
+
+class AdminCreateAccountInput(StrictSerializer):
+    """POST /v1/admin/users/: a creator or brand account created by a super admin."""
+
+    accountType = serializers.ChoiceField(choices=[Role.CREATOR, Role.BRAND])  # noqa: N815
+    fullName = serializers.CharField(max_length=120)  # noqa: N815
+    brandName = serializers.CharField(max_length=120, required=False, allow_blank=True)  # noqa: N815
+    email = serializers.EmailField(max_length=254)
+    phone = serializers.CharField(max_length=20, required=False, allow_blank=True, allow_null=True)
+    sendInvite = serializers.BooleanField()  # noqa: N815
+    password = serializers.CharField(
+        max_length=128, min_length=8, required=False, allow_blank=True, write_only=True, trim_whitespace=False
+    )
+    reason = serializers.CharField(max_length=500, required=False, allow_blank=True, default="")
+    note = serializers.CharField(max_length=2000, required=False, allow_blank=True, default="")
+
+    def validate_email(self, value: str) -> str:
+        return value.strip().lower()
+
+    def validate_phone(self, value: str | None) -> str | None:
+        from apps.core.exceptions import DomainError
+        from apps.identity.services import normalize_phone
+
+        if not value or not value.strip():
+            return None
+        try:
+            return normalize_phone(value)
+        except DomainError as exc:
+            raise serializers.ValidationError(exc.message) from None
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        from django.contrib.auth.password_validation import validate_password
+        from django.core.exceptions import ValidationError as DjangoValidationError
+
+        from apps.identity.serializers import _APP_PASSWORD_VALIDATORS
+
+        attrs["fullName"] = attrs["fullName"].strip()
+        if not attrs["fullName"]:
+            raise serializers.ValidationError({"fullName": ["Enter a name."]})
+        if attrs["accountType"] == Role.BRAND and not (attrs.get("brandName") or "").strip():
+            raise serializers.ValidationError({"brandName": ["Enter the brand name."]})
+        attrs["brandName"] = (attrs.get("brandName") or "").strip()
+        password = attrs.get("password") or ""
+        if attrs["sendInvite"]:
+            if password:
+                raise serializers.ValidationError({"password": ["Leave the password out when sending an invite."]})
+        else:
+            if not password:
+                raise serializers.ValidationError({"password": ["Enter a password, or send an invite instead."]})
+            candidate = User(email=attrs["email"], full_name=attrs["fullName"])
+            try:
+                validate_password(password, user=candidate, password_validators=_APP_PASSWORD_VALIDATORS)
+            except DjangoValidationError as exc:
+                raise serializers.ValidationError({"password": list(exc.messages)}) from None
+        return attrs
+
+
+class AdminCreateAccountResult(serializers.Serializer):
+    userId = serializers.UUIDField()  # noqa: N815
+    profileId = serializers.UUIDField()  # noqa: N815
+    accountType = serializers.CharField()  # noqa: N815
+    email = serializers.EmailField()
+    inviteSentTo = serializers.CharField(allow_null=True)  # noqa: N815
+    inviteExpiresAt = serializers.DateTimeField(allow_null=True)  # noqa: N815

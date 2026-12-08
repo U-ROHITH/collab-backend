@@ -18,6 +18,7 @@ from apps.campaigns.admin_serializers import (
 from apps.campaigns.models import Bid, BidStatus, Campaign, ModerationStatus
 from apps.core.audit import record_audit
 from apps.core.exceptions import Conflict, NotFound
+from apps.core.query import count_by
 from apps.identity.models import AdminRole
 from apps.identity.permissions import RequireAdminRoles
 from apps.notifications.services import notify
@@ -58,14 +59,16 @@ class AdminCampaignListView(APIView):
                 base_qs = base_qs.none()
 
         # Compute status counts on base query
-        counts = {
-            "pending": base_qs.filter(moderation_status=ModerationStatus.PENDING_REVIEW).count(),
-            "live": base_qs.filter(moderation_status=ModerationStatus.LIVE).count(),
-            "hidden": base_qs.filter(moderation_status=ModerationStatus.HIDDEN).count(),
-            "rejected": base_qs.filter(moderation_status=ModerationStatus.REJECTED).count(),
-            "removed": base_qs.filter(moderation_status=ModerationStatus.REMOVED).count(),
-            "total": base_qs.count(),
-        }
+        counts = count_by(
+            base_qs,
+            pending=Q(moderation_status=ModerationStatus.PENDING_REVIEW),
+            live=Q(moderation_status=ModerationStatus.LIVE),
+            hidden=Q(moderation_status=ModerationStatus.HIDDEN),
+            rejected=Q(moderation_status=ModerationStatus.REJECTED),
+            removed=Q(moderation_status=ModerationStatus.REMOVED),
+            total=None,
+            flagged=Q(moderation_status=ModerationStatus.PENDING_REVIEW) & ~Q(changed_fields=[]),
+        )
 
         # Filter queryset based on param
         if filter_status == "pending":
@@ -89,12 +92,6 @@ class AdminCampaignListView(APIView):
             )
         else:  # "all"
             qs = base_qs.order_by("-created_at")
-
-        # Compute flagged count
-        flagged_count = (
-            base_qs.filter(moderation_status=ModerationStatus.PENDING_REVIEW).exclude(changed_fields=[]).count()
-        )
-        counts["flagged"] = flagged_count
 
         try:
             limit = min(max(int(request.query_params.get("limit", 20)), 1), 100)

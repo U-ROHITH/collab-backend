@@ -255,11 +255,7 @@ class ListDetailOutput(serializers.ModelSerializer):
         from apps.identity.models import UserStatus
 
         items = obj.items.select_related("creator", "creator__user")
-        active_creators = [
-            i.creator
-            for i in items
-            if not i.creator.user or i.creator.user.status == UserStatus.ACTIVE
-        ]
+        active_creators = [i.creator for i in items if not i.creator.user or i.creator.user.status == UserStatus.ACTIVE]
         return CreatorCardOutput(active_creators, many=True).data
 
 

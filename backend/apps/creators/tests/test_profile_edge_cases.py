@@ -126,9 +126,7 @@ def test_creator_upi_id_private_validated_and_synced(make_creator: Any, anon: AP
         ("user99@paytm2", "user99@paytm2"),
     ],
 )
-def test_creator_patch_accepts_all_valid_upi_formats(
-    make_creator: Any, raw_upi: str, expected: str
-) -> None:
+def test_creator_patch_accepts_all_valid_upi_formats(make_creator: Any, raw_upi: str, expected: str) -> None:
     creator = make_creator("UPI Formats", kyc=False)
     resp = creator.patch(ME, {"upiId": raw_upi}, format="json")
     assert resp.status_code == 200, resp.json()
@@ -143,9 +141,7 @@ def test_creator_patch_rejects_malformed_upi(make_creator: Any, bad_upi: str) ->
     assert "upiId" in resp.json()["error"]["details"]
 
 
-def test_setup_step4_resubmits_signed_avatar_and_allows_phoneless_creator(
-    make_creator: Any, fake_storage: Any
-) -> None:
+def test_setup_step4_resubmits_signed_avatar_and_allows_phoneless_creator(make_creator: Any, fake_storage: Any) -> None:
     from apps.creators.tests.test_avatar_visibility import _upload_avatar
     from apps.identity.models import Role, User
     from apps.identity.services import complete_signup, issue_tokens

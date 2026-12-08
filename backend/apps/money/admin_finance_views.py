@@ -1,10 +1,11 @@
 import csv
 import io
-from datetime import timedelta
+from datetime import datetime, timedelta
+from typing import Any
 from uuid import UUID
 
 from django.db import transaction
-from django.db.models import Sum
+from django.db.models import Count, Q, Sum
 from django.http import HttpResponse
 from django.utils import timezone
 from drf_spectacular.utils import OpenApiParameter, extend_schema
@@ -47,10 +48,29 @@ class AdminPlatformRulesView(APIView):
         rule = PlatformRule.objects.filter(key="default").first()
         if rule is None:
             return Response({"commissionPct": 10.0, "gatewayPct": 2.0})
-        return Response({
-            "commissionPct": float(rule.commission_pct),
-            "gatewayPct": float(rule.gateway_pct),
-        })
+        return Response(
+            {
+                "commissionPct": float(rule.commission_pct),
+                "gatewayPct": float(rule.gateway_pct),
+            }
+        )
+
+
+def _month_bounds(now: datetime, count: int) -> list[tuple[datetime, datetime]]:
+    """[start, end) of this month and the count-1 before it, newest first."""
+    bounds = []
+    start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    for _ in range(count):
+        if start.month == 12:
+            end = start.replace(year=start.year + 1, month=1)
+        else:
+            end = start.replace(month=start.month + 1)
+        bounds.append((start, end))
+        if start.month == 1:
+            start = start.replace(year=start.year - 1, month=12)
+        else:
+            start = start.replace(month=start.month - 1)
+    return bounds
 
 
 @extend_schema(tags=["Admin - Finance"])
@@ -76,69 +96,58 @@ class AdminFinanceSummaryView(APIView):
         now = timezone.now()
         start_date = now - timedelta(days=months_count * 30)
 
-        # Completed orders
-        completed = Order.objects.filter(status=OrderStatus.COMPLETED, completed_at__gte=start_date)
-        total_gmv = completed.aggregate(s=Sum("subtotal_paise"))["s"] or 0
-        total_revenue = completed.aggregate(s=Sum("platform_fee_paise"))["s"] or 0
-        total_gst = completed.aggregate(s=Sum("gst_paise"))["s"] or 0
-        total_tds = completed.aggregate(s=Sum("tds_paise"))["s"] or 0
+        # Every figure comes from three grouped queries (one round trip each), not one query per month.
+        bounds = _month_bounds(now, months_count)
+        money_fields = {"gmv": "subtotal_paise", "rev": "platform_fee_paise", "gst": "gst_paise", "tds": "tds_paise"}
+        completed_in = Q(status=OrderStatus.COMPLETED)
+        order_aggs: dict[str, Any] = {
+            f"total_{key}": Sum(field, filter=completed_in & Q(completed_at__gte=start_date))
+            for key, field in money_fields.items()
+        }
+        order_aggs["escrow"] = Sum("subtotal_paise", filter=Q(status__in=ESCROW_HELD_STATUSES))
+        for i, (m_start, m_end) in enumerate(bounds):
+            in_month = completed_in & Q(completed_at__gte=m_start, completed_at__lt=m_end)
+            order_aggs[f"m{i}_count"] = Count("id", filter=in_month)
+            for key, field in money_fields.items():
+                order_aggs[f"m{i}_{key}"] = Sum(field, filter=in_month)
+        o = Order.objects.aggregate(**order_aggs)
 
-        # Escrow currently held
-        held = Order.objects.filter(status__in=ESCROW_HELD_STATUSES)
-        escrow_held = held.aggregate(s=Sum("subtotal_paise"))["s"] or 0
+        paid = Q(status__in=PAID_PAYOUT_STATUSES)
+        payout_aggs: dict[str, Any] = {"total": Sum("amount_paise", filter=paid & Q(processed_at__gte=start_date))}
+        for i, (m_start, m_end) in enumerate(bounds):
+            in_month = Q(processed_at__gte=m_start, processed_at__lt=m_end)
+            payout_aggs[f"m{i}"] = Sum("amount_paise", filter=paid & in_month)
+        w = WithdrawalRequest.objects.aggregate(**payout_aggs)
 
-        # Payouts processed in period
-        payouts_completed = WithdrawalRequest.objects.filter(
-            status__in=PAID_PAYOUT_STATUSES, processed_at__gte=start_date
-        )
-        payouts_processed = payouts_completed.aggregate(s=Sum("amount_paise"))["s"] or 0
-
-        # Monthly breakdown
-        monthly = []
-        for i in range(months_count):
-            m_start = (now.replace(day=1) - timedelta(days=i * 28)).replace(day=1)
-            # End of this month: first day of next month
-            if m_start.month == 12:
-                m_end = m_start.replace(year=m_start.year + 1, month=1, day=1)
-            else:
-                m_end = m_start.replace(month=m_start.month + 1, day=1)
-
-            m_orders = Order.objects.filter(
-                status=OrderStatus.COMPLETED, completed_at__gte=m_start, completed_at__lt=m_end
-            )
-            m_gmv = m_orders.aggregate(s=Sum("subtotal_paise"))["s"] or 0
-            m_rev = m_orders.aggregate(s=Sum("platform_fee_paise"))["s"] or 0
-            m_gst = m_orders.aggregate(s=Sum("gst_paise"))["s"] or 0
-            m_tds = m_orders.aggregate(s=Sum("tds_paise"))["s"] or 0
-
-            m_payouts = (
-                WithdrawalRequest.objects.filter(
-                    status__in=PAID_PAYOUT_STATUSES, processed_at__gte=m_start, processed_at__lt=m_end
-                )
-                .aggregate(s=Sum("amount_paise"))["s"]
-                or 0
-            )
-
-            monthly.append({
+        total_gmv, total_revenue = o["total_gmv"] or 0, o["total_rev"] or 0
+        total_gst, total_tds = o["total_gst"] or 0, o["total_tds"] or 0
+        escrow_held = o["escrow"] or 0
+        payouts_processed = w["total"] or 0
+        monthly = [
+            {
                 "month": m_start.strftime("%Y-%m"),
-                "gmvPaise": m_gmv,
-                "revenuePaise": m_rev,
-                "gstPaise": m_gst,
-                "tdsPaise": m_tds,
-                "payoutsPaise": m_payouts,
-                "ordersCount": m_orders.count(),
-            })
+                "gmvPaise": o[f"m{i}_gmv"] or 0,
+                "revenuePaise": o[f"m{i}_rev"] or 0,
+                "gstPaise": o[f"m{i}_gst"] or 0,
+                "tdsPaise": o[f"m{i}_tds"] or 0,
+                "payoutsPaise": w[f"m{i}"] or 0,
+                "ordersCount": o[f"m{i}_count"],
+            }
+            for i, (m_start, _) in enumerate(bounds)
+        ]
 
-        return Response({
-            "totalGmvPaise": total_gmv,
-            "totalRevenuePaise": total_revenue,
-            "totalGstPaise": total_gst,
-            "totalTdsPaise": total_tds,
-            "escrowHeldPaise": escrow_held,
-            "payoutsProcessedPaise": payouts_processed,
-            "months": months_count,
-            "monthly": monthly,
-        })
+        return Response(
+            {
+                "totalGmvPaise": total_gmv,
+                "totalRevenuePaise": total_revenue,
+                "totalGstPaise": total_gst,
+                "totalTdsPaise": total_tds,
+                "escrowHeldPaise": escrow_held,
+                "payoutsProcessedPaise": payouts_processed,
+                "months": months_count,
+                "monthly": monthly,
+            }
+        )
 
 
 STATUS_MAP = {
@@ -216,18 +225,20 @@ class AdminPayoutExportView(APIView):
 
         output = io.StringIO()
         writer = csv.writer(output)
-        writer.writerow([
-            "Payout ID",
-            "Creator ID",
-            "Creator Name",
-            "Creator Handle",
-            "Amount (INR)",
-            "Status",
-            "Payout Method",
-            "UPI ID",
-            "Created At",
-            "Processed At",
-        ])
+        writer.writerow(
+            [
+                "Payout ID",
+                "Creator ID",
+                "Creator Name",
+                "Creator Handle",
+                "Amount (INR)",
+                "Status",
+                "Payout Method",
+                "UPI ID",
+                "Created At",
+                "Processed At",
+            ]
+        )
 
         for p in payouts:
             details = p.payout_details or {}
@@ -240,18 +251,20 @@ class AdminPayoutExportView(APIView):
                 acc = details.get("accountNumber") or details.get("account_number") or ""
                 masked_method = f"bank: ***{acc[-4:]}" if len(acc) >= 4 else "bank: ***"
 
-            writer.writerow([
-                str(p.id),
-                str(p.creator_id),
-                p.creator.display_name if p.creator else "",
-                p.creator.slug if p.creator else "",
-                f"{p.amount_paise / 100.0:.2f}",
-                p.status,
-                masked_method,
-                creator_upi,
-                p.created_at.isoformat() if p.created_at else "",
-                p.processed_at.isoformat() if p.processed_at else "",
-            ])
+            writer.writerow(
+                [
+                    str(p.id),
+                    str(p.creator_id),
+                    p.creator.display_name if p.creator else "",
+                    p.creator.slug if p.creator else "",
+                    f"{p.amount_paise / 100.0:.2f}",
+                    p.status,
+                    masked_method,
+                    creator_upi,
+                    p.created_at.isoformat() if p.created_at else "",
+                    p.processed_at.isoformat() if p.processed_at else "",
+                ]
+            )
 
         record_audit(
             admin=request.user,

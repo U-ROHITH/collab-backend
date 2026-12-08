@@ -15,7 +15,6 @@ from apps.creators.serializers import (
     normalize_handle,
     serialize_portfolio_items,
 )
-from apps.identity.models import UserStatus
 from apps.kyc.admin_serializers import AdminAuditOutput
 
 
@@ -145,23 +144,9 @@ class AdminCreatorListOutput(serializers.ModelSerializer):
         return obj.user.status if obj.user else "active"
 
     def get_suspension(self, obj: Creator) -> dict[str, Any] | None:
-        if not obj.user or obj.user.status != UserStatus.SUSPENDED:
-            return None
-        from apps.identity.models import AuditLog
+        from apps.core.admin_lists import suspension_of
 
-        audit = (
-            AuditLog.objects.filter(entity_id=str(obj.user_id), action="account.suspend")
-            .select_related("actor")
-            .order_by("-created_at")
-            .first()
-        )
-        if not audit:
-            return {"at": None, "by": "system", "reason": "Account suspended"}
-        return {
-            "at": audit.created_at.isoformat() if audit.created_at else None,
-            "by": audit.actor.email or audit.actor.phone if audit.actor else "system",
-            "reason": audit.metadata.get("reason", "") if isinstance(audit.metadata, dict) else "",
-        }
+        return suspension_of(obj.user, self.context)
 
     def get_kycStatus(self, obj: Creator) -> str:  # noqa: N802
         from apps.kyc.services import status_of
@@ -306,30 +291,25 @@ class AdminCreatorDetailOutput(AdminCreatorListOutput):
         return serialize_admin_user_summary(obj.user)
 
     def get_metrics(self, obj: Creator) -> dict[str, Any]:
+        from django.db.models import Count, Q, Sum
+
         from apps.orders.models import Dispute, Order, OrderStatus
 
-        orders = list(Order.objects.filter(creator=obj))
-        completed = [o for o in orders if o.status == OrderStatus.COMPLETED]
-        in_progress = [
-            o
-            for o in orders
-            if o.status
-            in (
-                OrderStatus.FUNDED,
-                OrderStatus.DRAFT_SUBMITTED,
-                OrderStatus.REVISION_REQUESTED,
-                OrderStatus.APPROVED,
-            )
-        ]
-        disputes = Dispute.objects.filter(order__creator=obj).count()
-        gmv_paise = sum(o.subtotal_paise for o in completed)
+        live = (OrderStatus.FUNDED, OrderStatus.DRAFT_SUBMITTED, OrderStatus.REVISION_REQUESTED, OrderStatus.APPROVED)
+        done = Q(status=OrderStatus.COMPLETED)
+        m = Order.objects.filter(creator=obj).aggregate(
+            total=Count("pk"),
+            completed=Count("pk", filter=done),
+            in_progress=Count("pk", filter=Q(status__in=live)),
+            gmv=Sum("subtotal_paise", filter=done),
+        )
         return {
-            "totalOrders": len(orders),
-            "completedOrders": len(completed),
-            "inProgressOrders": len(in_progress),
-            "disputedOrders": disputes,
-            "completionRate": round((len(completed) / len(orders)) * 100, 1) if orders else 100.0,
-            "gmvPaise": gmv_paise,
+            "totalOrders": m["total"],
+            "completedOrders": m["completed"],
+            "inProgressOrders": m["in_progress"],
+            "disputedOrders": Dispute.objects.filter(order__creator=obj).count(),
+            "completionRate": round(m["completed"] / m["total"] * 100, 1) if m["total"] else 100.0,
+            "gmvPaise": m["gmv"] or 0,
         }
 
     def get_recentOrders(self, obj: Creator) -> list[dict[str, Any]]:  # noqa: N802
@@ -369,11 +349,7 @@ class AdminCreatorDetailOutput(AdminCreatorListOutput):
         target_ids = [str(obj.id)]
         if obj.user_id:
             target_ids.append(str(obj.user_id))
-        logs = (
-            AuditLog.objects.filter(entity_id__in=target_ids)
-            .select_related("actor")
-            .order_by("-created_at")[:20]
-        )
+        logs = AuditLog.objects.filter(entity_id__in=target_ids).select_related("actor").order_by("-created_at")[:20]
         return [
             {
                 "id": str(log.id),

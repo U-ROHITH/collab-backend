@@ -1,13 +1,14 @@
 from datetime import timedelta
 from typing import Any
 
+from django.db.models import Count, Q, Sum
 from django.utils import timezone
 from rest_framework import serializers
 
 from apps.brands.models import Brand
 from apps.campaigns.models import Campaign, ModerationStatus
+from apps.core.query import count_by
 from apps.core.serializers import serialize_admin_user_summary
-from apps.identity.models import UserStatus
 
 
 class AdminBrandListOutput(serializers.ModelSerializer):
@@ -73,23 +74,9 @@ class AdminBrandListOutput(serializers.ModelSerializer):
         return obj.owner.status if obj.owner else "active"
 
     def get_suspension(self, obj: Brand) -> dict[str, Any] | None:
-        if not obj.owner or obj.owner.status != UserStatus.SUSPENDED:
-            return None
-        from apps.identity.models import AuditLog
+        from apps.core.admin_lists import suspension_of
 
-        audit = (
-            AuditLog.objects.filter(entity_id=str(obj.owner_id), action="account.suspend")
-            .select_related("actor")
-            .order_by("-created_at")
-            .first()
-        )
-        if not audit:
-            return {"at": None, "by": "system", "reason": "Account suspended"}
-        return {
-            "at": audit.created_at.isoformat() if audit.created_at else None,
-            "by": audit.actor.email or audit.actor.phone if audit.actor else "system",
-            "reason": audit.metadata.get("reason", "") if isinstance(audit.metadata, dict) else "",
-        }
+        return suspension_of(obj.owner, self.context)
 
     def get_campaignsCount(self, obj: Brand) -> int:  # noqa: N802
         count = getattr(obj, "campaign_count", None)
@@ -98,19 +85,16 @@ class AdminBrandListOutput(serializers.ModelSerializer):
         return obj.campaigns.count()
 
     def get_postingSpike(self, obj: Brand) -> bool:  # noqa: N802
+        from apps.core.admin_lists import posting_spike
+
         spike = getattr(obj, "has_posting_spike", None)
         if spike is not None:
             return spike
-        now = timezone.now()
-        thirty_days_ago = now - timedelta(days=30)
-        recent_count = Campaign.objects.filter(brand=obj, created_at__gte=thirty_days_ago).count()
-        if recent_count < 5:
-            return False
-        total_campaigns = Campaign.objects.filter(brand=obj).count()
-        days_active = max(1, (now - obj.created_at).days)
-        months_active = max(1.0, days_active / 30.0)
-        monthly_average = total_campaigns / months_active
-        return recent_count > 2.0 * monthly_average
+        recent = getattr(obj, "recent_campaign_count", None)
+        if recent is None:
+            recent = Campaign.objects.filter(brand=obj, created_at__gte=timezone.now() - timedelta(days=30)).count()
+        total = self.get_campaignsCount(obj)
+        return posting_spike(recent=recent, total=total, created_at=obj.created_at)
 
     def get_reportsCount(self, obj: Brand) -> int:  # noqa: N802
         count = getattr(obj, "reports_count", None)
@@ -208,17 +192,24 @@ class AdminBrandDetailOutput(AdminBrandListOutput):
     def get_metrics(self, obj: Brand) -> dict[str, Any]:
         from apps.orders.models import Order, OrderStatus
 
-        campaigns = Campaign.objects.filter(brand=obj)
-        orders = list(Order.objects.filter(brand=obj))
-        completed = [o for o in orders if o.status == OrderStatus.COMPLETED]
-        total_spent = sum(o.subtotal_paise for o in completed)
+        c = count_by(
+            Campaign.objects.filter(brand=obj),
+            total=None,
+            live=Q(moderation_status=ModerationStatus.LIVE),
+            pending=Q(moderation_status=ModerationStatus.PENDING_REVIEW),
+        )
+        o = Order.objects.filter(brand=obj).aggregate(
+            total=Count("pk"),
+            completed=Count("pk", filter=Q(status=OrderStatus.COMPLETED)),
+            spent=Sum("subtotal_paise", filter=Q(status=OrderStatus.COMPLETED)),
+        )
         return {
-            "totalCampaigns": campaigns.count(),
-            "liveCampaigns": campaigns.filter(moderation_status=ModerationStatus.LIVE).count(),
-            "pendingCampaigns": campaigns.filter(moderation_status=ModerationStatus.PENDING_REVIEW).count(),
-            "totalOrders": len(orders),
-            "completedOrders": len(completed),
-            "totalSpentPaise": total_spent,
+            "totalCampaigns": c["total"],
+            "liveCampaigns": c["live"],
+            "pendingCampaigns": c["pending"],
+            "totalOrders": o["total"],
+            "completedOrders": o["completed"],
+            "totalSpentPaise": o["spent"] or 0,
         }
 
     def get_recentOrders(self, obj: Brand) -> list[dict[str, Any]]:  # noqa: N802
@@ -258,11 +249,7 @@ class AdminBrandDetailOutput(AdminBrandListOutput):
         target_ids = [str(obj.id)]
         if obj.owner_id:
             target_ids.append(str(obj.owner_id))
-        logs = (
-            AuditLog.objects.filter(entity_id__in=target_ids)
-            .select_related("actor")
-            .order_by("-created_at")[:20]
-        )
+        logs = AuditLog.objects.filter(entity_id__in=target_ids).select_related("actor").order_by("-created_at")[:20]
         return [
             {
                 "id": str(log.id),

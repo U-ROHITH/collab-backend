@@ -97,10 +97,9 @@ class SupportTicketOutput(serializers.ModelSerializer):
         is_admin = request and (
             getattr(request.user, "is_staff", False) or getattr(request.user, "role", None) == "admin"
         )
-        msgs = obj.messages.all()
-        if not is_admin:
-            msgs = msgs.filter(internal=False)
-        last_msg = msgs.order_by("-created_at").first()
+        # Work on the prefetched rows: .filter()/.order_by() here would cost one query per ticket.
+        visible = [m for m in obj.messages.all() if is_admin or not m.internal]
+        last_msg = max(visible, key=lambda m: m.created_at, default=None)
         if not last_msg:
             return None
         return {
@@ -123,10 +122,8 @@ class SupportTicketDetailOutput(SupportTicketOutput):
         is_admin = request and (
             getattr(request.user, "is_staff", False) or getattr(request.user, "role", None) == "admin"
         )
-        msgs = obj.messages.all()
-        if not is_admin:
-            msgs = msgs.filter(internal=False)
-        return SupportMessageOutput(msgs.order_by("created_at"), many=True, context=self.context).data
+        visible = sorted((m for m in obj.messages.all() if is_admin or not m.internal), key=lambda m: m.created_at)
+        return SupportMessageOutput(visible, many=True, context=self.context).data
 
     def get_order(self, obj: SupportTicket) -> dict[str, Any] | None:
         if not obj.order:

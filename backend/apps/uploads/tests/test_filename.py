@@ -15,6 +15,7 @@ pytestmark = pytest.mark.django_db
 # Helpers
 # ---------------------------------------------------------------------------
 
+
 def _ready_pdf(creator: Any, fake_storage: Any, filename: str = "") -> dict[str, Any]:
     """Upload a valid PDF deliverable and complete it. Returns the UploadOutput dict."""
     pdf = b"%PDF-1.7\n%fake well-formed\n"
@@ -44,6 +45,7 @@ def funded_order_fixture(brand: Any, creator: Any, campaign_payload: dict[str, A
 # ---------------------------------------------------------------------------
 # fileName persisted on POST /v1/uploads/
 # ---------------------------------------------------------------------------
+
 
 def test_filename_persisted_via_fileName_alias(creator: Any, fake_storage: Any) -> None:
     """fileName alias in the upload request is sanitised and stored as original_filename."""
@@ -124,6 +126,7 @@ def test_filename_survives_complete(creator: Any, fake_storage: Any) -> None:
 # fileName exposed on GET /v1/orders/{id}/deliverables/
 # ---------------------------------------------------------------------------
 
+
 def test_deliverable_file_includes_fileName(
     brand: Any, creator: Any, funded_order_fixture: dict[str, Any], fake_storage: Any
 ) -> None:
@@ -166,9 +169,7 @@ def test_deliverable_file_fileName_null_when_no_filename_given(
     assert file_field["fileName"] is None
 
 
-def test_deliverable_content_url_has_no_file_field(
-    creator: Any, funded_order_fixture: dict[str, Any]
-) -> None:
+def test_deliverable_content_url_has_no_file_field(creator: Any, funded_order_fixture: dict[str, Any]) -> None:
     """content_url deliverable → file field is None."""
     post_r = creator.post(
         f"/v1/orders/{funded_order_fixture['id']}/deliverables/",
@@ -184,6 +185,7 @@ def test_deliverable_content_url_has_no_file_field(
 # ---------------------------------------------------------------------------
 # Brand download-url access is still intact (regression guard)
 # ---------------------------------------------------------------------------
+
 
 def test_brand_can_access_deliverable_download_url(
     brand: Any, creator: Any, make_brand: Any, funded_order_fixture: dict[str, Any], fake_storage: Any
@@ -208,6 +210,7 @@ def test_brand_can_access_deliverable_download_url(
 # deliverable_submitted notification is still sent (regression guard)
 # ---------------------------------------------------------------------------
 
+
 def test_deliverable_submitted_notification_sent(
     brand: Any, creator: Any, funded_order_fixture: dict[str, Any], fake_storage: Any
 ) -> None:
@@ -221,6 +224,4 @@ def test_deliverable_submitted_notification_sent(
     )
     assert post_r.status_code == 201
     # Brand (not creator) should have received the notification
-    assert Notification.objects.filter(
-        user=brand.user, type="deliverable_submitted"
-    ).exists()
+    assert Notification.objects.filter(user=brand.user, type="deliverable_submitted").exists()

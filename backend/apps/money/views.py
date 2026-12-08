@@ -1,4 +1,5 @@
 from django.conf import settings
+from django.db.models import Prefetch
 from drf_spectacular.utils import extend_schema
 from rest_framework import status
 from rest_framework.permissions import AllowAny
@@ -13,7 +14,7 @@ from apps.creators.views import _my_creator
 from apps.identity.permissions import IsBrand, IsCreator
 from apps.kyc.services import require_verified as require_kyc
 from apps.money import services
-from apps.money.models import WithdrawalRequest
+from apps.money.models import PaymentReceipt, WithdrawalRequest
 from apps.money.serializers import (
     CheckoutSessionOutput,
     CreatorPayoutSummaryOutput,
@@ -46,7 +47,6 @@ class CheckoutView(APIView):
             actor=request.user,
             order_id=validated.get("orderId"),
             package_id=validated.get("packageId"),
-            cart=validated.get("cart", False),
             currency=validated.get("currency", "INR"),
             usage_rights=validated.get("usageRights"),
         )
@@ -283,7 +283,7 @@ class BrandPaymentsHistoryView(APIView):
         orders = (
             Order.objects.filter(brand=brand)
             .select_related("creator", "brand")
-            .prefetch_related("receipts", "payouts")
+            .prefetch_related(Prefetch("receipts", queryset=PaymentReceipt.objects.order_by("-created_at")), "payouts")
             .order_by("-created_at")
         )
         entries: list[dict[str, object]] = []
@@ -292,76 +292,85 @@ class BrandPaymentsHistoryView(APIView):
             if order.payment_status == PaymentStatus.SUBMITTED:
                 ts = order.payment_claimed_at or order.updated_at
                 amt = order.payment_claimed_amount_paise or order.brand_total_paise
-                entries.append({
-                    "type": "payment_claim",
-                    "event": "payment_claim_submitted",
-                    "status": "submitted",
-                    "orderId": str(order.id),
-                    "orderTitle": order.title,
-                    "creatorName": creator_name,
-                    "amount": money(amt),
-                    "utr": order.payment_utr or None,
-                    "timestamp": ts,
-                    "createdAt": ts,
-                })
+                entries.append(
+                    {
+                        "type": "payment_claim",
+                        "event": "payment_claim_submitted",
+                        "status": "submitted",
+                        "orderId": str(order.id),
+                        "orderTitle": order.title,
+                        "creatorName": creator_name,
+                        "amount": money(amt),
+                        "utr": order.payment_utr or None,
+                        "timestamp": ts,
+                        "createdAt": ts,
+                    }
+                )
 
-            receipt = order.receipts.order_by("-created_at").first()
+            receipts = order.receipts.all()  # prefetched newest first: no query per order
+            receipt = receipts[0] if receipts else None
             if receipt or order.funded_at:
                 ts = order.funded_at or (receipt.created_at if receipt else order.updated_at)
                 amt = receipt.amount_paise if receipt else order.brand_total_paise
                 utr = (receipt.gateway_payment_id if receipt else "") or order.payment_utr or None
-                entries.append({
-                    "type": "mark_paid",
-                    "event": "payment_confirmed",
-                    "status": "paid",
-                    "orderId": str(order.id),
-                    "orderTitle": order.title,
-                    "creatorName": creator_name,
-                    "amount": money(amt),
-                    "utr": utr,
-                    "paidAt": ts,
-                    "timestamp": ts,
-                    "createdAt": ts,
-                })
+                entries.append(
+                    {
+                        "type": "mark_paid",
+                        "event": "payment_confirmed",
+                        "status": "paid",
+                        "orderId": str(order.id),
+                        "orderTitle": order.title,
+                        "creatorName": creator_name,
+                        "amount": money(amt),
+                        "utr": utr,
+                        "paidAt": ts,
+                        "timestamp": ts,
+                        "createdAt": ts,
+                    }
+                )
 
             for payout in order.payouts.all():
                 if payout.status in ("paid", "released", "completed"):
                     details = payout.payout_details if isinstance(payout.payout_details, dict) else {}
                     ts = payout.processed_at or payout.updated_at
                     utr = details.get("utr") or details.get("reference") or None
-                    entries.append({
-                        "type": "mark_sent",
-                        "event": "payout_sent",
-                        "status": "released",
-                        "payoutId": str(payout.id),
-                        "orderId": str(order.id),
-                        "orderTitle": order.title,
-                        "creatorName": creator_name,
-                        "amount": money(payout.amount_paise),
-                        "utr": utr,
-                        "note": details.get("note") or None,
-                        "sentAt": ts,
-                        "timestamp": ts,
-                        "createdAt": ts,
-                    })
+                    entries.append(
+                        {
+                            "type": "mark_sent",
+                            "event": "payout_sent",
+                            "status": "released",
+                            "payoutId": str(payout.id),
+                            "orderId": str(order.id),
+                            "orderTitle": order.title,
+                            "creatorName": creator_name,
+                            "amount": money(payout.amount_paise),
+                            "utr": utr,
+                            "note": details.get("note") or None,
+                            "sentAt": ts,
+                            "timestamp": ts,
+                            "createdAt": ts,
+                        }
+                    )
 
             if order.payment_status == PaymentStatus.REFUNDED or order.refunded_at:
                 ts = order.refunded_at or order.updated_at
                 amt = order.refund_amount_paise if order.refund_amount_paise is not None else order.brand_total_paise
-                entries.append({
-                    "type": "refund",
-                    "event": "order_refunded",
-                    "status": "refunded",
-                    "orderId": str(order.id),
-                    "orderTitle": order.title,
-                    "creatorName": creator_name,
-                    "amount": money(amt),
-                    "utr": order.refund_utr or None,
-                    "note": order.refund_note or None,
-                    "refundedAt": ts,
-                    "timestamp": ts,
-                    "createdAt": ts,
-                })
+                entries.append(
+                    {
+                        "type": "refund",
+                        "event": "order_refunded",
+                        "status": "refunded",
+                        "orderId": str(order.id),
+                        "orderTitle": order.title,
+                        "creatorName": creator_name,
+                        "amount": money(amt),
+                        "utr": order.refund_utr or None,
+                        "note": order.refund_note or None,
+                        "refundedAt": ts,
+                        "timestamp": ts,
+                        "createdAt": ts,
+                    }
+                )
 
         entries.sort(key=lambda item: item["timestamp"], reverse=True)  # type: ignore[arg-type, return-value]
         return Response(entries)

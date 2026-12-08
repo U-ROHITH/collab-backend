@@ -189,9 +189,7 @@ def test_creator_can_rebid_after_withdrawing_bid(brand_owner: User, creator_user
     assert resp_dup2.json()["error"]["code"] == "BID_EXISTS"
 
 
-def test_bid_cannot_exceed_campaign_budget_max(
-    brand_owner: User, creator_user: User, make_creator: Any
-) -> None:
+def test_bid_cannot_exceed_campaign_budget_max(brand_owner: User, creator_user: User, make_creator: Any) -> None:
     brand = brand_owner.brand
     campaign = Campaign.objects.create(
         brand=brand,
@@ -244,4 +242,3 @@ def test_bid_cannot_exceed_campaign_budget_max(
         format="json",
     )
     assert under.status_code == 201, under.json()
-

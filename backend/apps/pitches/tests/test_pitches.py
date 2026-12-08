@@ -29,6 +29,7 @@ def _make_campaign(
 # 1. Brand Profile Endpoint (GET /v1/brands/{id}/)
 # ---------------------------------------------------------------------------
 
+
 def test_brand_profile_fields_and_suspended_brand_404(
     brand: Any, creator: Any, make_brand: Any, campaign_payload: dict[str, Any]
 ) -> None:
@@ -55,8 +56,15 @@ def test_brand_profile_fields_and_suspended_brand_404(
     assert "location" in data
     assert "about" in data
     private_keys = {
-        "dealCount", "dealsCount", "spend", "rating", "ratingSum",
-        "phone", "email", "gstin", "billingAddress",
+        "dealCount",
+        "dealsCount",
+        "spend",
+        "rating",
+        "ratingSum",
+        "phone",
+        "email",
+        "gstin",
+        "billingAddress",
     }
     assert not private_keys & set(data)
 
@@ -70,6 +78,7 @@ def test_brand_profile_fields_and_suspended_brand_404(
 # ---------------------------------------------------------------------------
 # 2. General Pitch Creation & Duplicate 409 ALREADY_PITCHED
 # ---------------------------------------------------------------------------
+
 
 def test_pitch_create_general_and_duplicate_conflict(brand: Any, creator: Any) -> None:
     bid = brand.user.brand.id
@@ -101,6 +110,7 @@ def test_pitch_create_general_and_duplicate_conflict(brand: Any, creator: Any) -
 # ---------------------------------------------------------------------------
 # 3. Campaign Validation: foreign, closed, unapproved -> 400 BRIEF_NOT_THIS_BRAND
 # ---------------------------------------------------------------------------
+
 
 def test_pitch_create_campaign_validation(
     brand: Any, creator: Any, make_brand: Any, campaign_payload: dict[str, Any]
@@ -154,6 +164,7 @@ def test_pitch_create_campaign_validation(
 # 4. Input Validation: trimmed message length & links -> 400 VALIDATION_ERROR
 # ---------------------------------------------------------------------------
 
+
 def test_pitch_input_validation(brand: Any, creator: Any) -> None:
     bid = brand.user.brand.id
 
@@ -197,6 +208,7 @@ def test_pitch_input_validation(brand: Any, creator: Any) -> None:
 # ---------------------------------------------------------------------------
 # 5. Pitch Editing & Edit Limits
 # ---------------------------------------------------------------------------
+
 
 def test_pitch_edit_lifecycle(brand: Any, creator: Any, make_creator: Any) -> None:
     bid = brand.user.brand.id
@@ -263,6 +275,7 @@ def test_pitch_edit_allowed_after_read(brand: Any, creator: Any) -> None:
 # 6. Mark Read & Decline Flow
 # ---------------------------------------------------------------------------
 
+
 def test_pitch_read_and_decline_permissions_and_idempotency(brand: Any, creator: Any, make_brand: Any) -> None:
     bid = brand.user.brand.id
     p = creator.post(
@@ -313,6 +326,7 @@ def test_pitch_read_and_decline_permissions_and_idempotency(brand: Any, creator:
 # 7. 15-Day Cooldown & Re-pitching
 # ---------------------------------------------------------------------------
 
+
 def test_pitch_15_day_cooldown_and_retry(brand: Any, creator: Any) -> None:
     bid = brand.user.brand.id
     p = creator.post(
@@ -361,6 +375,7 @@ def test_pitch_15_day_cooldown_and_retry(brand: Any, creator: Any) -> None:
 # ---------------------------------------------------------------------------
 # 8. Listing Endpoints & Filters
 # ---------------------------------------------------------------------------
+
 
 def test_pitch_list_filters_and_suspended_exclusion(
     brand: Any, creator: Any, make_creator: Any, campaign_payload: dict[str, Any]
@@ -420,6 +435,7 @@ def test_pitch_list_filters_and_suspended_exclusion(
 # 9. Notifications Verification
 # ---------------------------------------------------------------------------
 
+
 def test_pitch_notifications_flow(brand: Any, creator: Any, campaign_payload: dict[str, Any]) -> None:
     bid = brand.user.brand.id
     c = _make_campaign(brand, campaign_payload)
@@ -458,6 +474,7 @@ def test_pitch_notifications_flow(brand: Any, creator: Any, campaign_payload: di
 # ---------------------------------------------------------------------------
 # 10. No DELETE endpoint
 # ---------------------------------------------------------------------------
+
 
 def test_pitch_no_delete_endpoint(creator: Any, brand: Any) -> None:
     bid = brand.user.brand.id

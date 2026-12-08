@@ -3,6 +3,11 @@ from typing import Any
 from rest_framework_simplejwt.authentication import JWTAuthentication
 from rest_framework_simplejwt.exceptions import AuthenticationFailed
 
+# Reachable while an admin-set password still has to be replaced (everything else answers 403).
+PASSWORD_CHANGE_ALLOWED_PATHS = frozenset(
+    {"/v1/auth/password/change/", "/v1/auth/me/", "/v1/auth/logout/", "/v1/auth/logout-all/"}
+)
+
 
 class ActiveUserJWTAuthentication(JWTAuthentication):
     """Verifies our JWT, then loads the user from the DB on every request.
@@ -38,6 +43,18 @@ class ActiveUserJWTAuthentication(JWTAuthentication):
         if not user.is_active:
             raise AuthenticationFailed("User not found or inactive.", code="user_not_found")
         return user
+
+    def authenticate(self, request: Any) -> Any:
+        result = super().authenticate(request)
+        if result is not None and getattr(result[0], "must_change_password", False):
+            if request.path not in PASSWORD_CHANGE_ALLOWED_PATHS:
+                from apps.core.exceptions import Forbidden
+
+                raise Forbidden(
+                    "Set a new password before continuing.",
+                    code="PASSWORD_CHANGE_REQUIRED",
+                )
+        return result
 
     def get_user(self, validated_token: Any) -> Any:
         from apps.identity.services import password_version

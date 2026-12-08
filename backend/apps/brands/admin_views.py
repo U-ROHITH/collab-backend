@@ -1,8 +1,6 @@
-from datetime import timedelta
 from uuid import UUID
 
 from django.db.models import Exists, OuterRef, Q
-from django.utils import timezone
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework.request import Request
 from rest_framework.response import Response
@@ -13,7 +11,7 @@ from apps.brands.admin_serializers import (
     AdminBrandListOutput,
 )
 from apps.brands.models import Brand
-from apps.campaigns.models import Campaign
+from apps.core.admin_lists import annotate_brand_stats, annotate_posting_spike, load_suspensions
 from apps.core.exceptions import NotFound
 from apps.identity.models import AdminRole, UserStatus
 from apps.identity.permissions import RequireAdminRoles
@@ -84,25 +82,8 @@ class AdminBrandListView(APIView):
         # Posting spike filter
         posting_spike_param = request.query_params.get("postingSpike")
         if posting_spike_param is not None:
-            now = timezone.now()
-            thirty_days_ago = now - timedelta(days=30)
             want_spike = str(posting_spike_param).lower() in ("true", "1")
-            # Collect brands with spike
-            all_brands = list(qs)
-            matching_ids = []
-            for b in all_brands:
-                recent_c = Campaign.objects.filter(brand=b, created_at__gte=thirty_days_ago).count()
-                if recent_c >= 5:
-                    total_c = Campaign.objects.filter(brand=b).count()
-                    days = max(1, (now - b.created_at).days)
-                    months = max(1.0, days / 30.0)
-                    monthly_avg = total_c / months
-                    has_spike = recent_c > 2.0 * monthly_avg
-                else:
-                    has_spike = False
-                if has_spike == want_spike:
-                    matching_ids.append(b.id)
-            qs = qs.filter(id__in=matching_ids)
+            qs = annotate_posting_spike(qs).filter(posting_spike=want_spike)  # one SQL filter, not 2 queries/brand
 
         try:
             limit = min(max(int(request.query_params.get("limit", 20)), 1), 100)
@@ -119,8 +100,9 @@ class AdminBrandListView(APIView):
                 pass
 
         total_matching = qs.count()
-        items = list(qs.order_by("-created_at")[:limit])
-        serialized_data = AdminBrandListOutput(items, many=True).data
+        items = list(annotate_brand_stats(qs).order_by("-created_at")[:limit])
+        context = {"suspensions": load_suspensions(b.owner for b in items)}
+        serialized_data = AdminBrandListOutput(items, many=True, context=context).data
 
         return Response(
             {
@@ -145,7 +127,7 @@ class AdminBrandDetailView(APIView):
 
     @extend_schema(responses={200: AdminBrandDetailOutput})
     def get(self, request: Request, id: UUID) -> Response:
-        brand = Brand.objects.select_related("owner", "owner__kyc").filter(pk=id).first()
+        brand = annotate_brand_stats(Brand.objects.select_related("owner", "owner__kyc").filter(pk=id)).first()
         if brand is None:
             raise NotFound("Brand not found.")
         return Response(AdminBrandDetailOutput(brand).data)

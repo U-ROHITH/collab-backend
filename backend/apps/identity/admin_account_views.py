@@ -15,10 +15,12 @@ from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, Ou
 
 from apps.campaigns.models import Bid, BidStatus, Campaign, ModerationStatus
 from apps.core.audit import record_audit
-from apps.core.exceptions import Conflict, NotFound
+from apps.core.exceptions import Conflict, Forbidden, NotFound
 from apps.identity.admin_account_serializers import (
     AdminAccountActionResult,
     AdminAccountUserOutput,
+    AdminCreateAccountInput,
+    AdminCreateAccountResult,
     AdminDeleteAccountInput,
     AdminDeleteAccountResult,
     AdminKycDirectApproveInput,
@@ -33,6 +35,7 @@ from apps.identity.admin_account_serializers import (
     AdminSuperAdminDeleteInput,
     AdminSuspendAccountInput,
 )
+from apps.identity.admin_accounts import admin_create_account, mask_destination
 from apps.identity.models import (
     AdminRole,
     OtpChallenge,
@@ -44,6 +47,7 @@ from apps.identity.models import (
 )
 from apps.identity.permissions import RequireAdminRoles
 from apps.identity.services import (
+    _assert_no_open_obligations,
     _hash_code,
     admin_set_password,
     delete_or_anonymise_user,
@@ -131,6 +135,7 @@ class AdminSuspendAccountView(APIView):
                     )
 
             from apps.core.public_cache import invalidate
+
             invalidate()
 
             audit_detail = {"reason": reason, "role": user.role}
@@ -186,6 +191,7 @@ class AdminReactivateAccountView(APIView):
             user.save(update_fields=["status", "updated_at"])
 
             from apps.core.public_cache import invalidate
+
             invalidate()
 
             audit_detail = {"reason": reason, "role": user.role}
@@ -227,6 +233,14 @@ class AdminPasswordResetView(APIView):
         user = User.objects.filter(pk=user_id).first()
         if user is None:
             raise NotFound("User not found.")
+        if user.role == Role.ADMIN or user.is_staff:
+            # An admin's password plus first-time authenticator setup is a full admin sign-in, so letting one admin
+            # set another's password would hand over that account (and its role).
+            raise Forbidden(
+                "Admin passwords can't be reset here. The admin uses 'Forgot password' or a super admin "
+                "re-runs grant_admin.",
+                code="ADMIN_ACCOUNT_PROTECTED",
+            )
 
         input_serializer = AdminPasswordResetInput(data=request.data if request.data else {}, context={"user": user})
         input_serializer.is_valid(raise_exception=True)
@@ -244,7 +258,7 @@ class AdminPasswordResetView(APIView):
             )
             return Response(
                 {
-                    "sentTo": user.email or user.phone or None,
+                    "sentTo": mask_destination(user.email or user.phone),
                     "expiresAt": None,
                     "expiresInMinutes": 0,
                     "message": "Password reset successfully.",
@@ -275,7 +289,7 @@ class AdminPasswordResetView(APIView):
             challenge.save()
 
             audit_detail: dict[str, Any] = {
-                "destination": destination,
+                "destination": mask_destination(destination),
                 "expiresInMinutes": 30,
             }
             if reason:
@@ -305,18 +319,18 @@ class AdminPasswordResetView(APIView):
                 try:
                     send_email_otp(user.email, code)
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("Failed to send password reset email to %s: %s", user.email, exc)
+                    logger.warning("Failed to send password reset email for user %s: %s", user.pk, exc)
             elif channel == OtpChannel.SMS and user.phone:
                 from apps.identity.providers import send_sms_otp
 
                 try:
                     send_sms_otp(user.phone, code)
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("Failed to send password reset SMS to %s: %s", user.phone, exc)
+                    logger.warning("Failed to send password reset SMS for user %s: %s", user.pk, exc)
 
             return Response(
                 {
-                    "sentTo": destination,
+                    "sentTo": mask_destination(destination),
                     "expiresAt": expires_at.isoformat(),
                     "expiresInMinutes": 30,
                     "message": "Password reset initiated successfully.",
@@ -339,9 +353,7 @@ class AdminSessionsListView(APIView):
             raise NotFound("User not found.")
 
         tokens = (
-            OutstandingToken.objects.filter(user=user)
-            .exclude(blacklistedtoken__isnull=False)
-            .order_by("-created_at")
+            OutstandingToken.objects.filter(user=user).exclude(blacklistedtoken__isnull=False).order_by("-created_at")
         )
         return Response(AdminSessionOutput(tokens, many=True).data)
 
@@ -381,9 +393,7 @@ class AdminSessionsRevokeView(APIView):
             )
 
 
-def _handle_delete_or_anonymise(
-    request: Request, user_id: UUID, *, forced_mode: str | None = None
-) -> Response:
+def _handle_delete_or_anonymise(request: Request, user_id: UUID, *, forced_mode: str | None = None) -> Response:
     resolved_id = _resolve_user_id(user_id)
     user = User.objects.filter(pk=resolved_id).first()
     if user is None:
@@ -393,6 +403,9 @@ def _handle_delete_or_anonymise(
     inp.is_valid(raise_exception=True)
     v = inp.validated_data
     mode = forced_mode or v.get("mode", "auto")
+    if mode != "anonymise":
+        # Same guard as DELETE /admin/users/<id>/: no deleting with an open order or money in escrow.
+        _assert_no_open_obligations(user)
     result = delete_or_anonymise_user(
         user=user,
         admin=request.user,
@@ -412,9 +425,10 @@ def _handle_delete_or_anonymise(
 
 @extend_schema(tags=["Admin - Users"])
 class AdminDeleteAccountView(APIView):
-    """Delete an account cleanly (or anonymise when orders/payments exist)."""
+    """Delete an account cleanly (or anonymise when orders/payments exist). Super admin only, like
+    DELETE /admin/users/<id>/; Trust & Safety use /anonymise/, which keeps the history."""
 
-    permission_classes = [RequireAdminRoles(AdminRole.TRUST_SAFETY)]
+    permission_classes = [RequireAdminRoles(AdminRole.SUPER_ADMIN)]
 
     @extend_schema(request=AdminDeleteAccountInput, responses={200: AdminDeleteAccountResult})
     def post(self, request: Request, user_id: UUID) -> Response:
@@ -492,9 +506,7 @@ class AdminKycRemindView(APIView):
         reason = inp.validated_data.get("reason", "").strip()
         note = inp.validated_data.get("note", "").strip()
         final_message = (
-            raw_message
-            or reason
-            or "Please complete your KYC verification to keep your account up to date."
+            raw_message or reason or "Please complete your KYC verification to keep your account up to date."
         )
 
         title = "KYC Verification Reminder"
@@ -638,4 +650,30 @@ class AdminKycDirectApproveView(APIView):
                 "kycStatus": kyc.status,
                 "audit": audit,
             }
+        )
+
+
+@extend_schema(tags=["Admin - Users"])
+class AdminCreateAccountView(APIView):
+    """POST: create a creator or brand account (super admin only). KYC and business checks stay not-started."""
+
+    permission_classes = [RequireAdminRoles(AdminRole.SUPER_ADMIN)]
+    throttle_scope = "writes"
+
+    @extend_schema(request=AdminCreateAccountInput, responses={201: AdminCreateAccountResult})
+    def post(self, request: Request) -> Response:
+        inp = AdminCreateAccountInput(data=request.data)
+        inp.is_valid(raise_exception=True)
+        created = admin_create_account(admin=request.user, data=inp.validated_data)
+        user = created.user
+        return Response(
+            {
+                "userId": str(user.pk),
+                "profileId": created.profile_id,
+                "accountType": user.role,
+                "email": user.email,
+                "inviteSentTo": mask_destination(user.email) if created.invite_expires_at else None,
+                "inviteExpiresAt": created.invite_expires_at.isoformat() if created.invite_expires_at else None,
+            },
+            status=http_status.HTTP_201_CREATED,
         )

@@ -271,11 +271,7 @@ def create_bid(*, creator: Creator, campaign_id: UUID, data: dict[str, Any]) -> 
     _check_bid_price(campaign, fields.get("price_paise"))
     try:
         with transaction.atomic():
-            existing = (
-                Bid.objects.select_for_update()
-                .filter(campaign=campaign, creator=creator)
-                .first()
-            )
+            existing = Bid.objects.select_for_update().filter(campaign=campaign, creator=creator).first()
             if existing is not None:
                 if existing.status != BidStatus.WITHDRAWN:
                     raise Conflict("You already bid on this campaign. Edit your bid instead.", code="BID_EXISTS")

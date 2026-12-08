@@ -270,9 +270,7 @@ def test_admin_hide_and_restore_campaign(
     cid = c["id"]
 
     # Cannot hide pending campaign
-    assert (
-        admin_client.post(f"/v1/admin/campaigns/{cid}/hide/", {"reason": "test"}, format="json").status_code == 409
-    )
+    assert admin_client.post(f"/v1/admin/campaigns/{cid}/hide/", {"reason": "test"}, format="json").status_code == 409
 
     # Approve
     admin_client.post(f"/v1/admin/campaigns/{cid}/approve/")
@@ -329,9 +327,7 @@ def test_admin_remove_campaign_declines_bids(
     bid_id = bid_resp.json()["data"]["id"]
 
     # Remove campaign
-    remove_resp = admin_client.post(
-        f"/v1/admin/campaigns/{cid}/remove/", {"reason": "Terms violation"}, format="json"
-    )
+    remove_resp = admin_client.post(f"/v1/admin/campaigns/{cid}/remove/", {"reason": "Terms violation"}, format="json")
     assert remove_resp.status_code == 200
     assert remove_resp.json()["data"]["campaign"]["moderationStatus"] == "removed"
 

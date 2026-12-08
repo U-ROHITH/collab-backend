@@ -27,6 +27,7 @@ from apps.identity.serializers import (
     OtpVerifyInput,
     PasswordChangeInput,
     PasswordResetInput,
+    PasswordSetFromInviteInput,
     RefreshInput,
     RegisterInput,
     SelfDeleteInput,
@@ -267,3 +268,26 @@ class SignupCompleteView(APIView):
             password=v.get("password") or None,
         )
         return Response(MeOutput(user).data, status=status.HTTP_201_CREATED)
+
+
+class PasswordSetFromInviteView(APIView):
+    """POST {token, password, confirmPassword} -> {access, refresh, user}.
+
+    Completes an account an admin created with an invite. The link works once and expires.
+    """
+
+    authentication_classes: list = []
+    permission_classes = [AllowAny]
+    throttle_scope = "otp_verify"
+
+    @extend_schema(request=PasswordSetFromInviteInput, responses=AuthTokensOutput)
+    def post(self, request: Request) -> Response:
+        from apps.identity.admin_accounts import set_password_from_invite
+
+        data = PasswordSetFromInviteInput(data=request.data)
+        data.is_valid(raise_exception=True)
+        user = set_password_from_invite(token=data.validated_data["token"], password=data.validated_data["password"])
+        result = services.issue_tokens(user, method="password")
+        return Response(
+            AuthTokensOutput({"access": result.access, "refresh": result.refresh, "user": result.user}).data
+        )

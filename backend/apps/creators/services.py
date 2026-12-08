@@ -4,6 +4,7 @@ from uuid import UUID
 
 from django.db import transaction
 from django.db.models import F
+from django.utils import timezone
 from django.utils.text import slugify
 
 from apps.core.exceptions import NotFound
@@ -230,3 +231,19 @@ def deactivate_package(*, creator: Creator, package_id: UUID) -> None:
 
 def apply_review(*, creator_id: UUID, stars: int) -> None:
     Creator.objects.filter(pk=creator_id).update(rating_sum=F("rating_sum") + stars, rating_count=F("rating_count") + 1)
+
+
+def recount_rating(creator_id: Any) -> None:
+    """Recompute a creator's rating from their visible reviews in one UPDATE: no rows pulled into Python, and no
+    lost update if two moderators act at once (the old read-sum-save did both)."""
+    from django.db.models import Count, IntegerField, OuterRef, Subquery, Sum
+    from django.db.models.functions import Coalesce
+
+    from apps.orders.models import Review, ReviewStatus
+
+    visible = Review.objects.filter(creator=OuterRef("pk"), status=ReviewStatus.VISIBLE).order_by().values("creator")
+    Creator.objects.filter(pk=creator_id).update(
+        rating_count=Coalesce(Subquery(visible.annotate(n=Count("pk")).values("n")), 0, output_field=IntegerField()),
+        rating_sum=Coalesce(Subquery(visible.annotate(s=Sum("stars")).values("s")), 0, output_field=IntegerField()),
+        updated_at=timezone.now(),
+    )

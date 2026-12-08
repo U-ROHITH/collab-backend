@@ -38,7 +38,8 @@ def test_cors_origins(cors: None, origin: str, allowed: bool) -> None:
 
 
 def test_default_cors_and_csrf_trusted_origins_include_burntstack_and_exclude_legacy(
-    settings, monkeypatch  # type: ignore[no-untyped-def]
+    settings,
+    monkeypatch,  # type: ignore[no-untyped-def]
 ) -> None:
     import importlib
     import os

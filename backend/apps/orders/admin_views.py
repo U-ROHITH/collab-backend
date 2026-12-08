@@ -1,9 +1,10 @@
 import secrets
 import uuid
+from typing import Any
 from uuid import UUID
 
 from django.db import IntegrityError, models, transaction
-from django.db.models import Q, Sum
+from django.db.models import Count, Q, Sum
 from django.utils import timezone
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import status as http_status
@@ -14,6 +15,7 @@ from rest_framework.views import APIView
 
 from apps.core.audit import record_audit
 from apps.core.exceptions import Conflict, NotFound
+from apps.creators.services import recount_rating
 from apps.identity.models import AdminRole
 from apps.identity.permissions import RequireAdminRoles
 from apps.money.models import CreatorWallet, PaymentReceipt, PaymentSession, WalletTransaction, WithdrawalRequest
@@ -152,10 +154,7 @@ class AdminReviewDeleteView(APIView):
 
         with transaction.atomic():
             review = (
-                Review.objects.select_for_update(of=("self",))
-                .select_related("creator", "brand")
-                .filter(pk=id)
-                .first()
+                Review.objects.select_for_update(of=("self",)).select_related("creator", "brand").filter(pk=id).first()
             )
             if review is None:
                 raise NotFound("Review not found.")
@@ -164,18 +163,13 @@ class AdminReviewDeleteView(APIView):
             review.flag_reason = reason
             review.save(update_fields=["status", "flag_reason", "updated_at"])
 
-            # Recalculate creator rating from visible reviews
-            creator = review.creator
-            visible_reviews = Review.objects.filter(creator=creator, status=ReviewStatus.VISIBLE)
-            creator.rating_count = visible_reviews.count()
-            creator.rating_sum = sum(r.stars for r in visible_reviews)
-            creator.save(update_fields=["rating_count", "rating_sum", "updated_at"])
+            recount_rating(review.creator_id)
 
             audit = record_audit(
                 admin=request.user,
                 action="review.delete",
                 target=review,
-                detail={"reason": reason, "creatorId": str(creator.id)},
+                detail={"reason": reason, "creatorId": str(review.creator_id)},
             )
 
             return Response(
@@ -200,10 +194,7 @@ class AdminReviewKeepView(APIView):
 
         with transaction.atomic():
             review = (
-                Review.objects.select_for_update(of=("self",))
-                .select_related("creator", "brand")
-                .filter(pk=id)
-                .first()
+                Review.objects.select_for_update(of=("self",)).select_related("creator", "brand").filter(pk=id).first()
             )
             if review is None:
                 raise NotFound("Review not found.")
@@ -212,18 +203,13 @@ class AdminReviewKeepView(APIView):
             review.flag_reason = ""
             review.save(update_fields=["status", "flag_reason", "updated_at"])
 
-            # Recalculate creator rating
-            creator = review.creator
-            visible_reviews = Review.objects.filter(creator=creator, status=ReviewStatus.VISIBLE)
-            creator.rating_count = visible_reviews.count()
-            creator.rating_sum = sum(r.stars for r in visible_reviews)
-            creator.save(update_fields=["rating_count", "rating_sum", "updated_at"])
+            recount_rating(review.creator_id)
 
             audit = record_audit(
                 admin=request.user,
                 action="review.keep",
                 target=review,
-                detail={"note": note, "creatorId": str(creator.id)},
+                detail={"note": note, "creatorId": str(review.creator_id)},
             )
 
             return Response(
@@ -277,11 +263,7 @@ class AdminOrderListView(APIView):
 
         q = request.query_params.get("q", "").strip()
         if q:
-            qs = qs.filter(
-                Q(title__icontains=q)
-                | Q(brand__name__icontains=q)
-                | Q(creator__display_name__icontains=q)
-            )
+            qs = qs.filter(Q(title__icontains=q) | Q(brand__name__icontains=q) | Q(creator__display_name__icontains=q))
 
         total = qs.count()
 
@@ -316,18 +298,17 @@ class AdminOrderPipelineView(APIView):
 
     @extend_schema(responses={200: AdminOrderPipelineOutput})
     def get(self, request: Request) -> Response:
-        pipeline = []
+        aggs: dict[str, Any] = {}
         for st in OrderStatus.values:
-            st_orders = Order.objects.filter(status=st)
-            cnt = st_orders.count()
-            val = st_orders.aggregate(s=Sum("subtotal_paise"))["s"] or 0
-            pipeline.append({"status": st, "count": cnt, "value": val})
-
-        held_orders = Order.objects.filter(status__in=ESCROW_HELD_STATUSES)
-        held_total = held_orders.aggregate(s=Sum("subtotal_paise"))["s"] or 0
-
-        disputed_orders = Order.objects.filter(status=OrderStatus.DISPUTED)
-        disputed_total = disputed_orders.aggregate(s=Sum("subtotal_paise"))["s"] or 0
+            aggs[f"{st}__n"] = Count("id", filter=Q(status=st))
+            aggs[f"{st}__v"] = Sum("subtotal_paise", filter=Q(status=st))
+        aggs["held"] = Sum("subtotal_paise", filter=Q(status__in=ESCROW_HELD_STATUSES))
+        totals = Order.objects.aggregate(**aggs)  # one query
+        pipeline = [
+            {"status": st, "count": totals[f"{st}__n"], "value": totals[f"{st}__v"] or 0} for st in OrderStatus.values
+        ]
+        held_total = totals["held"] or 0
+        disputed_total = totals[f"{OrderStatus.DISPUTED}__v"] or 0
 
         return Response(
             {
@@ -346,11 +327,7 @@ class AdminOrderDetailView(APIView):
 
     @extend_schema(responses={200: AdminOrderDetailOutput})
     def get(self, request: Request, id: UUID) -> Response:
-        order = (
-            Order.objects.select_related("brand", "creator", "brand__owner", "creator__user")
-            .filter(pk=id)
-            .first()
-        )
+        order = Order.objects.select_related("brand", "creator", "brand__owner", "creator__user").filter(pk=id).first()
         if order is None:
             raise NotFound("Order not found.")
         return Response(AdminOrderDetailOutput(order).data)
@@ -413,11 +390,7 @@ class AdminOrderForceReleaseView(APIView):
             )
 
             # Record or set payout to processing
-            w = (
-                WithdrawalRequest.objects.select_for_update()
-                .filter(creator=order.creator, status="pending")
-                .first()
-            )
+            w = WithdrawalRequest.objects.select_for_update().filter(creator=order.creator, status="pending").first()
             if w:
                 w.status = "processing"
                 w.save(update_fields=["status", "updated_at"])
@@ -798,10 +771,7 @@ class AdminOrderMarkPaidView(APIView):
                 },
             )
 
-            order = (
-                Order.objects.select_related("brand", "creator", "brand__owner", "creator__user")
-                .get(pk=order.pk)
-            )
+            order = Order.objects.select_related("brand", "creator", "brand__owner", "creator__user").get(pk=order.pk)
             return Response(
                 {
                     "order": AdminOrderListOutput(order).data,
@@ -1054,4 +1024,3 @@ class AdminDisputeResolveView(APIView):
                 },
                 status=http_status.HTTP_200_OK,
             )
-

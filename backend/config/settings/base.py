@@ -144,7 +144,26 @@ else:
 # --- Realtime (Django Channels) -----------------------------------------------------------------
 # Redis is required when more than one process serves WebSockets (production); in-memory is dev-only.
 if REDIS_URL:
-    CHANNEL_LAYERS = {"default": {"BACKEND": "channels_redis.core.RedisChannelLayer", "CONFIG": {"hosts": [REDIS_URL]}}}
+    # The layer waits for messages with a 5 s blocking BZPOPMIN. redis-py 8 defaults socket_timeout to 5 s too,
+    # so the read raced the timeout and every idle WebSocket crashed with "Timeout reading from ...".
+    # The socket timeout must stay well above that blocking read.
+    CHANNEL_LAYERS = {
+        "default": {
+            "BACKEND": "channels_redis.core.RedisChannelLayer",
+            "CONFIG": {
+                "hosts": [
+                    {
+                        "address": REDIS_URL,
+                        "socket_timeout": 30,
+                        "socket_connect_timeout": 5,
+                        "socket_keepalive": True,
+                        "health_check_interval": 30,
+                        "retry_on_timeout": True,
+                    }
+                ]
+            },
+        }
+    }
 else:
     CHANNEL_LAYERS = {"default": {"BACKEND": "channels.layers.InMemoryChannelLayer"}}
 
@@ -258,6 +277,9 @@ DATA_ENCRYPTION_KEY = env("DATA_ENCRYPTION_KEY", default="")
 DATA_ENCRYPTION_KEY_VERSION = env.int("DATA_ENCRYPTION_KEY_VERSION", default=1)
 # KYC enforcement flags: creator KYC is required by default; brand KYC is optional.
 # Setting KYC_ENFORCED (or REQUIRE_KYC) explicitly acts as an optional global override for both roles.
+# Admin-created accounts: where the set-password link points, and how long it works.
+ACCOUNT_SET_PASSWORD_URL = env("ACCOUNT_SET_PASSWORD_URL", default="https://linkloom.burntstack.in/set-password")
+ACCOUNT_INVITE_TTL_HOURS = env.int("ACCOUNT_INVITE_TTL_HOURS", default=72)
 BRAND_KYC_ENFORCED = env.bool("BRAND_KYC_ENFORCED", default=False)
 CREATOR_KYC_ENFORCED = env.bool("CREATOR_KYC_ENFORCED", default=True)
 _raw_kyc_override = env("KYC_ENFORCED", default=env("REQUIRE_KYC", default=""))
@@ -278,6 +300,7 @@ GOOGLE_OAUTH_CLIENT_IDS = env.list(
 )
 
 # --- OTP / messaging providers ----------------------------------------------------------------
+OTP_TOTP_ISSUER = "Linkloom Admin"  # label shown in the admin's authenticator app
 OTP_DELIVERY = env("OTP_DELIVERY", default="live")  # "live" | "console" (console only allowed with DEBUG)
 OTP_TTL_SECONDS = 300
 OTP_MAX_ATTEMPTS = 5

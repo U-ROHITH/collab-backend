@@ -207,23 +207,27 @@ class AdminOrderDetailOutput(AdminOrderListOutput):
         events = obj.events.select_related("actor").order_by("-created_at")
         timeline = []
         for log in logs:
-            timeline.append({
-                "id": str(log.id),
-                "action": log.action,
-                "actorEmail": log.actor.email if log.actor else "system",
-                "timestamp": log.created_at,
-                "detail": log.detail,
-                "hash": log.hash,
-            })
+            timeline.append(
+                {
+                    "id": str(log.id),
+                    "action": log.action,
+                    "actorEmail": log.actor.email if log.actor else "system",
+                    "timestamp": log.created_at,
+                    "detail": log.detail,
+                    "hash": log.hash,
+                }
+            )
         for ev in events:
-            timeline.append({
-                "id": str(ev.id),
-                "action": f"order.{ev.event}",
-                "actorEmail": ev.actor.email if ev.actor else "system",
-                "timestamp": ev.created_at,
-                "detail": {"fromStatus": ev.from_status, "toStatus": ev.to_status, "reason": ev.reason},
-                "hash": "",
-            })
+            timeline.append(
+                {
+                    "id": str(ev.id),
+                    "action": f"order.{ev.event}",
+                    "actorEmail": ev.actor.email if ev.actor else "system",
+                    "timestamp": ev.created_at,
+                    "detail": {"fromStatus": ev.from_status, "toStatus": ev.to_status, "reason": ev.reason},
+                    "hash": "",
+                }
+            )
         timeline.sort(key=lambda x: x["timestamp"], reverse=True)
         return timeline
 
@@ -404,5 +408,3 @@ class AdminDisputeResolveResult(serializers.Serializer):
     dispute = AdminDisputeDetailOutput()
     order = AdminOrderListOutput()
     audit = AdminAuditOutput()
-
-

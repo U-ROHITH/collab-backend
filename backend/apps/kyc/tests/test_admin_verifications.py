@@ -618,9 +618,7 @@ def test_creator_kyc_submit_and_approve_without_pan(make_creator: Any) -> None:
         content_type="application/pdf",
         size_bytes=1024,
     )
-    assert (
-        creator.put("/v1/kyc/id/", {"idType": "aadhaar", "uploadId": str(up.id)}, format="json").status_code == 200
-    )
+    assert creator.put("/v1/kyc/id/", {"idType": "aadhaar", "uploadId": str(up.id)}, format="json").status_code == 200
     assert (
         creator.put(
             "/v1/kyc/bank/",
@@ -670,9 +668,7 @@ def test_creator_kyc_upi_detail_and_approval(make_creator: Any) -> None:
         content_type="application/pdf",
         size_bytes=1024,
     )
-    assert (
-        creator.put("/v1/kyc/id/", {"idType": "aadhaar", "uploadId": str(up.id)}, format="json").status_code == 200
-    )
+    assert creator.put("/v1/kyc/id/", {"idType": "aadhaar", "uploadId": str(up.id)}, format="json").status_code == 200
     assert (
         creator.put(
             "/v1/kyc/bank/",

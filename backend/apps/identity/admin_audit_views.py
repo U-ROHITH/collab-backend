@@ -143,30 +143,34 @@ class AdminAuditLogExportView(APIView):
 
         output = io.StringIO()
         writer = csv.writer(output)
-        writer.writerow([
-            "ID",
-            "Timestamp",
-            "Actor Email",
-            "Action",
-            "Entity Type",
-            "Entity ID",
-            "Detail",
-            "Hash",
-            "Previous Hash",
-        ])
+        writer.writerow(
+            [
+                "ID",
+                "Timestamp",
+                "Actor Email",
+                "Action",
+                "Entity Type",
+                "Entity ID",
+                "Detail",
+                "Hash",
+                "Previous Hash",
+            ]
+        )
 
         for log in logs:
-            writer.writerow([
-                str(log.id),
-                log.created_at.isoformat() if log.created_at else "",
-                log.actor.email or log.actor.phone if log.actor else "system",
-                log.action,
-                log.entity_type,
-                log.entity_id,
-                json.dumps(log.metadata),
-                log.hash,
-                log.prev_hash,
-            ])
+            writer.writerow(
+                [
+                    str(log.id),
+                    log.created_at.isoformat() if log.created_at else "",
+                    log.actor.email or log.actor.phone if log.actor else "system",
+                    log.action,
+                    log.entity_type,
+                    log.entity_id,
+                    json.dumps(log.metadata),
+                    log.hash,
+                    log.prev_hash,
+                ]
+            )
 
         record_audit(
             admin=request.user,
@@ -178,4 +182,3 @@ class AdminAuditLogExportView(APIView):
         response = HttpResponse(output.getvalue(), content_type="text/csv")
         response["Content-Disposition"] = 'attachment; filename="audit-log.csv"'
         return response
-

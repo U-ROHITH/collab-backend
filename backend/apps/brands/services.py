@@ -179,9 +179,7 @@ def replace_hidden_creators(*, brand: Brand, creator_ids: list[UUID]) -> list[st
 
     with transaction.atomic():
         BrandHiddenCreator.objects.filter(brand=brand).delete()
-        BrandHiddenCreator.objects.bulk_create(
-            [BrandHiddenCreator(brand=brand, creator_id=cid) for cid in unique_ids]
-        )
+        BrandHiddenCreator.objects.bulk_create([BrandHiddenCreator(brand=brand, creator_id=cid) for cid in unique_ids])
     return [str(cid) for cid in unique_ids]
 
 

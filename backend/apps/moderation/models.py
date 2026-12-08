@@ -93,9 +93,7 @@ class BidAlertStatus(models.TextChoices):
 class BidAlert(BaseModel):
     campaign = models.ForeignKey("campaigns.Campaign", on_delete=models.CASCADE, related_name="bid_alerts")
     alert_type = models.CharField(max_length=64, choices=BidAlertType.choices)
-    severity = models.CharField(
-        max_length=16, choices=BidAlertSeverity.choices, default=BidAlertSeverity.MEDIUM
-    )
+    severity = models.CharField(max_length=16, choices=BidAlertSeverity.choices, default=BidAlertSeverity.MEDIUM)
     details = models.JSONField(default=dict, blank=True)
     status = models.CharField(
         max_length=20, choices=BidAlertStatus.choices, default=BidAlertStatus.PENDING, db_index=True
@@ -125,4 +123,3 @@ class BidAlert(BaseModel):
         indexes = [
             models.Index(fields=["status", "severity", "created_at"]),
         ]
-

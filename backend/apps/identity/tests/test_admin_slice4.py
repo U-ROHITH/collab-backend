@@ -577,7 +577,7 @@ def test_admin_password_reset_accepts_reason_and_note(creator: APIClient) -> Non
     )
     assert resp.status_code == 200
     data = resp.json()["data"]
-    assert data["sentTo"] == "creator_reset_test@linkloom.test"
+    assert data["sentTo"] == "cr•••@linkloom.test"  # masked: the admin never sees the full address
     assert data["expiresInMinutes"] == 30
     assert "expiresAt" in data
     assert data["audit"]["id"]
@@ -705,9 +705,7 @@ def test_direct_register_without_otp_and_login_parity() -> None:
     assert b_me["email"] == "directbrand@example.com" and b_me["phone"] == "+919876543210"
 
     # Brand profile update: rejecting duplicate/invalid phone, updating valid phone
-    assert (
-        brand_client.patch("/v1/brands/me/", {"phone": "+919876543211"}, format="json").status_code == 409
-    )
+    assert brand_client.patch("/v1/brands/me/", {"phone": "+919876543211"}, format="json").status_code == 409
     assert brand_client.patch("/v1/brands/me/", {"phone": "12345"}, format="json").status_code == 422
     b_upd = brand_client.patch("/v1/brands/me/", {"phone": "98765 43299"}, format="json")
     assert b_upd.status_code == 200 and b_upd.json()["data"]["phone"] == "+919876543299"
@@ -858,17 +856,17 @@ def test_admin_direct_password_reset_api_and_ops_view(creator: APIClient) -> Non
     assert target.check_password("OpsChangedPass!2026")
 
 
-def test_admin_delete_and_anonymise_account_for_support_tickets(
-    make_brand: Any, make_creator: Any
-) -> None:
+def test_admin_delete_and_anonymise_account_for_support_tickets(make_brand: Any, make_creator: Any) -> None:
     from apps.orders import services as order_services
     from apps.orders.models import Order
     from apps.support.models import SupportTicket, TicketStatus, TicketTopic
     from tests.fixtures import USAGE_RIGHTS
 
-    admin_client, _ = _make_admin_client(role=AdminRole.TRUST_SAFETY)
+    admin_client, _ = _make_admin_client(role=AdminRole.SUPER_ADMIN)
+    ts_client, _ = _make_admin_client(role=AdminRole.TRUST_SAFETY)
 
     # 1. Account without orders/payments (even with an "account" support ticket) is deleted completely
+    #    (super admin only: Trust & Safety get 403 and use /anonymise/ instead)
     fresh_creator = make_creator("Delete Candidate", kyc=False)
     SupportTicket.objects.create(
         user=fresh_creator.user,
@@ -876,6 +874,7 @@ def test_admin_delete_and_anonymise_account_for_support_tickets(
         topic=TicketTopic.ACCOUNT,
         subject="Please delete my account",
     )
+    assert ts_client.post(f"/v1/admin/users/{fresh_creator.user.id}/delete/").status_code == 403
     del_resp = admin_client.post(f"/v1/admin/users/{fresh_creator.user.id}/delete/")
     assert del_resp.status_code == 200, del_resp.json()
     assert del_resp.json()["data"]["outcome"] == "deleted"
@@ -884,7 +883,7 @@ def test_admin_delete_and_anonymise_account_for_support_tickets(
     # 2. Account with orders is safely anonymised, keeping financial/order rows and closing account ticket
     brand_c = make_brand("Keep Financial Brand")
     cr_c = make_creator("Financial Creator")
-    order_services.create_order(
+    open_order = order_services.create_order(
         actor=brand_c.user,
         brand=brand_c.user.brand,
         creator=cr_c.user.creator,
@@ -903,6 +902,10 @@ def test_admin_delete_and_anonymise_account_for_support_tickets(
         topic=TicketTopic.ACCOUNT,
         subject="Delete my account (GDPR)",
     )
+
+    blocked = admin_client.post(f"/v1/admin/users/{cr_c.user.id}/delete/", {"reason": "ticket"}, format="json")
+    assert blocked.status_code == 409  # an open order blocks deletion
+    Order.objects.filter(pk=open_order.pk).update(status="completed")
 
     anon_resp = admin_client.post(
         f"/v1/admin/users/{cr_c.user.id}/delete/",

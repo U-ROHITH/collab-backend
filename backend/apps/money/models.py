@@ -65,9 +65,7 @@ class CreatorWallet(BaseModel):
 class WithdrawalRequest(BaseModel):
     creator = models.ForeignKey("creators.Creator", on_delete=models.CASCADE, related_name="withdrawals")
     wallet = models.ForeignKey(CreatorWallet, on_delete=models.CASCADE, related_name="withdrawals")
-    order = models.ForeignKey(
-        "orders.Order", null=True, blank=True, on_delete=models.SET_NULL, related_name="payouts"
-    )
+    order = models.ForeignKey("orders.Order", null=True, blank=True, on_delete=models.SET_NULL, related_name="payouts")
     amount_paise = models.BigIntegerField()
     currency = models.CharField(max_length=3, default="INR")
     payout_method = models.CharField(max_length=16)  # "upi" | "bank_transfer"

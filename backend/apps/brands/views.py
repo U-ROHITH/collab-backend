@@ -253,9 +253,7 @@ class HiddenCreatorsView(APIView):
     def put(self, request: Request) -> Response:
         data = HiddenCreatorsInput(data=request.data)
         data.is_valid(raise_exception=True)
-        ids = services.replace_hidden_creators(
-            brand=my_brand(request), creator_ids=data.validated_data["creatorIds"]
-        )
+        ids = services.replace_hidden_creators(brand=my_brand(request), creator_ids=data.validated_data["creatorIds"])
         return Response(ids)
 
 

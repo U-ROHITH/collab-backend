@@ -8,6 +8,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.core.exceptions import NotFound
+from apps.core.query import count_by
 from apps.identity.models import AdminRole
 from apps.identity.permissions import RequireAdminRoles
 from apps.support import services
@@ -49,13 +50,14 @@ class AdminTicketListView(APIView):
     def get(self, request: Request) -> Response:
         base_qs = SupportTicket.objects.select_related("user", "assignee", "order")
 
-        counts = {
-            "open": base_qs.filter(status=TicketStatus.OPEN).count(),
-            "waitingOnUser": base_qs.filter(status=TicketStatus.WAITING_ON_USER).count(),
-            "resolved": base_qs.filter(status=TicketStatus.RESOLVED).count(),
-            "closed": base_qs.filter(status=TicketStatus.CLOSED).count(),
-            "total": base_qs.count(),
-        }
+        counts = count_by(
+            base_qs,
+            open=Q(status=TicketStatus.OPEN),
+            waitingOnUser=Q(status=TicketStatus.WAITING_ON_USER),
+            resolved=Q(status=TicketStatus.RESOLVED),
+            closed=Q(status=TicketStatus.CLOSED),
+            total=None,
+        )
 
         qs = base_qs
 

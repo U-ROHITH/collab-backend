@@ -150,9 +150,7 @@ def test_public_creator_age_filters_and_admin_dob_privacy(make_creator: Any, ano
     assert "dateOfBirth" not in detail
 
     # Discovery search filters: gender + minAge + maxAge
-    list_res = anon.get(
-        f"/v1/creators/?gender=female&minAge={expected_age_c1 - 1}&maxAge={expected_age_c1 + 1}"
-    )
+    list_res = anon.get(f"/v1/creators/?gender=female&minAge={expected_age_c1 - 1}&maxAge={expected_age_c1 + 1}")
     assert list_res.status_code == 200
     items = list_res.json()["data"]
     assert [it["id"] for it in items] == [str(c1.user.creator.id)]

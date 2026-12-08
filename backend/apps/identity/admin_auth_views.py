@@ -2,7 +2,7 @@ from typing import Any
 
 from drf_spectacular.utils import extend_schema
 from rest_framework import status
-from rest_framework.permissions import AllowAny, IsAdminUser
+from rest_framework.permissions import AllowAny
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.throttling import BaseThrottle
@@ -10,6 +10,7 @@ from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from apps.identity import services
+from apps.identity.permissions import IsAdminUser
 from apps.identity.serializers import (
     AdminAuthTokensOutput,
     AdminLoginInput,
@@ -41,6 +42,7 @@ class AdminLoginView(APIView):
         return Response(
             {
                 "mfaRequired": res["mfaRequired"],
+                "mfaSetupRequired": res["mfaSetupRequired"],
                 "mfaToken": res["mfaToken"],
                 "user": AdminUserOutput(res["user"]).data,
             }
@@ -90,8 +92,10 @@ class AdminLogoutView(APIView):
         if refresh:
             try:
                 token = RefreshToken(refresh)
-                token.blacklist()
-            except Exception:  # noqa: S110
+                # Only the caller's own session: never someone else's token handed in here.
+                if str(token.get("user_id")) == str(request.user.pk):
+                    token.blacklist()
+            except Exception:  # noqa: S110 - an expired or unknown token is already unusable
                 pass
         services.record_audit(admin=request.user, action="admin.logout", target=request.user, detail={})
         return Response({"success": True, "message": "Successfully logged out."}, status=status.HTTP_200_OK)
