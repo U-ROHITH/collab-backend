@@ -3,9 +3,12 @@ from typing import Any
 from django.utils import timezone
 from rest_framework import serializers
 
-from apps.core.serializers import StrictSerializer
+from apps.core.serializers import MoneyField, StrictSerializer, normalize_utr
+from apps.creators.serializers import money
 from apps.kyc.admin_serializers import AdminAuditOutput
+from apps.money.serializers import PaymentReceiptOutput, extract_creator_upi
 from apps.orders.models import Dispute, Order, Review
+from apps.orders.serializers import get_order_status_label
 
 
 class AdminReviewOutput(serializers.ModelSerializer):
@@ -47,14 +50,12 @@ class AdminReviewActionResult(serializers.Serializer):
     audit = AdminAuditOutput()
 
 
-class AdminOrderPartyOutput(serializers.Serializer):
-    id = serializers.UUIDField()
-    name = serializers.CharField()
-    email = serializers.CharField(required=False, allow_blank=True, default="")
-    avatarUrl = serializers.CharField(required=False, allow_null=True)  # noqa: N815
-
-
 class AdminOrderListOutput(serializers.ModelSerializer):
+    statusLabel = serializers.SerializerMethodField()  # noqa: N815
+    paymentStatus = serializers.CharField(source="payment_status")  # noqa: N815
+    paymentUtr = serializers.CharField(source="payment_utr")  # noqa: N815
+    refundUtr = serializers.CharField(source="refund_utr")  # noqa: N815
+    price = serializers.SerializerMethodField()
     brand = serializers.SerializerMethodField()
     creator = serializers.SerializerMethodField()
     subtotalPaise = serializers.IntegerField(source="subtotal_paise")  # noqa: N815
@@ -80,6 +81,11 @@ class AdminOrderListOutput(serializers.ModelSerializer):
             "deliverables",
             "brief",
             "status",
+            "statusLabel",
+            "paymentStatus",
+            "paymentUtr",
+            "refundUtr",
+            "price",
             "brand",
             "creator",
             "subtotalPaise",
@@ -99,19 +105,29 @@ class AdminOrderListOutput(serializers.ModelSerializer):
         )
 
     def get_brand(self, obj: Order) -> dict[str, Any]:
+        from apps.core.media import sign_media_url
+
         return {
             "id": str(obj.brand_id),
             "name": obj.brand.name if obj.brand else "",
             "email": obj.brand.owner.email if (obj.brand and obj.brand.owner) else "",
-            "avatarUrl": getattr(obj.brand, "logo_url", None),
+            "avatarUrl": sign_media_url(getattr(obj.brand, "logo_url", None)),
         }
 
+    def get_statusLabel(self, obj: Order) -> str:  # noqa: N802
+        return get_order_status_label(obj.status)
+
+    def get_price(self, obj: Order) -> dict[str, Any]:
+        return money(obj.subtotal_paise)  # type: ignore[return-value]
+
     def get_creator(self, obj: Order) -> dict[str, Any]:
+        from apps.core.media import sign_media_url
+
         return {
             "id": str(obj.creator_id),
             "name": obj.creator.display_name if obj.creator else "",
             "email": obj.creator.user.email if (obj.creator and obj.creator.user) else "",
-            "avatarUrl": getattr(obj.creator, "avatar_url", None),
+            "avatarUrl": sign_media_url(getattr(obj.creator, "avatar_url", None)),
         }
 
 
@@ -125,14 +141,6 @@ class AdminOrderPipelineOutput(serializers.Serializer):
     pipeline = AdminOrderPipelineItem(many=True)
     heldTotal = serializers.IntegerField()  # noqa: N815
     disputedTotal = serializers.IntegerField()  # noqa: N815
-
-
-class AdminOrderFinancialBreakdown(serializers.Serializer):
-    price = serializers.IntegerField()
-    commission = serializers.IntegerField()
-    gateway = serializers.IntegerField()
-    creatorGets = serializers.IntegerField()  # noqa: N815
-    linkloomNet = serializers.IntegerField()  # noqa: N815
 
 
 class AdminOrderDetailOutput(AdminOrderListOutput):
@@ -169,14 +177,26 @@ class AdminOrderDetailOutput(AdminOrderListOutput):
         from apps.money.models import WithdrawalRequest
 
         w = (
-            WithdrawalRequest.objects.filter(creator=obj.creator)
+            WithdrawalRequest.objects.select_related("creator", "creator__user", "creator__user__kyc")
+            .filter(creator=obj.creator, payout_details__orderId=str(obj.id))
             .order_by("-created_at")
             .first()
         )
+        if w is None:
+            w = (
+                WithdrawalRequest.objects.select_related("creator", "creator__user", "creator__user__kyc")
+                .filter(creator=obj.creator)
+                .order_by("-created_at")
+                .first()
+            )
+        details = w.payout_details if (w and isinstance(w.payout_details, dict)) else {}
+        creator_upi = extract_creator_upi(w) if w else (getattr(obj.creator, "upi_id", "") or None)
         return {
             "status": w.status if w else ("processing" if obj.released_at else "pending"),
             "amountPaise": obj.creator_payout_paise,
-            "payoutMethod": w.payout_method if w else "bank_transfer",
+            "payoutMethod": w.payout_method if w else "upi",
+            "upiId": creator_upi,
+            "utr": details.get("utr") or details.get("reference") or None,
             "processedAt": w.processed_at if w else obj.released_at,
         }
 
@@ -210,13 +230,79 @@ class AdminOrderDetailOutput(AdminOrderListOutput):
 
 class AdminEscrowActionInput(StrictSerializer):
     reason = serializers.CharField(min_length=12, max_length=1000)
+    note = serializers.CharField(required=False, allow_blank=True, max_length=1000, default="")
     disputeId = serializers.UUIDField(required=False, allow_null=True)  # noqa: N815
+
+
+class AdminOrderRefundInput(StrictSerializer):
+    utr = serializers.CharField(required=False, allow_blank=True, max_length=64, default="")
+    amount = MoneyField(required=False, allow_null=True)
+    amountPaise = serializers.IntegerField(required=False, allow_null=True, min_value=1)  # noqa: N815
+    note = serializers.CharField(required=False, allow_blank=True, max_length=1000, default="")
+    reason = serializers.CharField(required=False, allow_blank=True, min_length=12, max_length=1000, default="")
+    disputeId = serializers.UUIDField(required=False, allow_null=True)  # noqa: N815
+
+    def to_internal_value(self, data: Any) -> Any:
+        if isinstance(data, dict) and "amount" in data and isinstance(data["amount"], str) and "." in data["amount"]:
+            from decimal import Decimal, InvalidOperation
+
+            mut = dict(data)
+            try:
+                dec = Decimal(mut["amount"])
+            except InvalidOperation:
+                raise serializers.ValidationError({"amount": ["Enter a valid amount."]}) from None
+            mut["amount"] = int((dec * 100).to_integral_value())
+            data = mut
+        return super().to_internal_value(data)
+
+    def validate_utr(self, value: str) -> str:
+        if not value or not value.strip():
+            return ""
+        return normalize_utr(value)
 
 
 class AdminEscrowActionResult(serializers.Serializer):
     order = AdminOrderListOutput()
     audit = AdminAuditOutput()
     disputeResolved = serializers.BooleanField()  # noqa: N815
+
+
+class AdminOrderMarkPaidInput(StrictSerializer):
+    paymentReference = serializers.CharField(required=False, allow_blank=True, max_length=120, default="")  # noqa: N815
+    reference = serializers.CharField(required=False, allow_blank=True, max_length=120, default="")
+    utr = serializers.CharField(required=False, allow_blank=True, max_length=64, default="")
+    method = serializers.CharField(required=False, allow_blank=True, max_length=40, default="")
+    amount = serializers.DecimalField(max_digits=12, decimal_places=2, required=False, allow_null=True, min_value=1)
+    amountPaise = serializers.IntegerField(required=False, allow_null=True, min_value=1)  # noqa: N815
+    paidAt = serializers.DateTimeField(required=False, allow_null=True)  # noqa: N815
+    note = serializers.CharField(required=False, allow_blank=True, max_length=1000, default="")
+    reason = serializers.CharField(required=False, allow_blank=True, max_length=500, default="")
+
+    def validate_utr(self, value: str) -> str:
+        if not value or not value.strip():
+            return ""
+        return normalize_utr(value)
+
+
+class AdminPaymentClaimRejectInput(StrictSerializer):
+    reason = serializers.CharField(min_length=3, max_length=1000)
+
+    def validate_reason(self, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) < 3:
+            raise serializers.ValidationError("Enter a rejection reason (at least 3 characters).")
+        return cleaned
+
+
+class AdminPaymentClaimRejectResult(serializers.Serializer):
+    order = AdminOrderListOutput()
+    audit = AdminAuditOutput()
+
+
+class AdminOrderMarkPaidResult(serializers.Serializer):
+    order = AdminOrderListOutput()
+    receipt = PaymentReceiptOutput()
+    audit = AdminAuditOutput()
 
 
 class AdminDisputeListOutput(serializers.ModelSerializer):
@@ -311,6 +397,7 @@ class AdminDisputeDetailOutput(AdminDisputeListOutput):
 
 class AdminDisputeResolveInput(StrictSerializer):
     reason = serializers.CharField(min_length=4, max_length=1000)
+    note = serializers.CharField(required=False, allow_blank=True, max_length=1000, default="")
 
 
 class AdminDisputeResolveResult(serializers.Serializer):

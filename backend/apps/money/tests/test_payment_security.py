@@ -22,6 +22,7 @@ VERIFY = "/v1/payments/verify/"
 
 @pytest.fixture(autouse=True)
 def razorpay_secrets(settings: Any) -> None:
+    settings.RAZORPAY_ENABLED = True
     settings.RAZORPAY_KEY_SECRET = KEY_SECRET
     settings.RAZORPAY_WEBHOOK_SECRET = WEBHOOK_SECRET
 

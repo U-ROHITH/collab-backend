@@ -48,7 +48,9 @@ def test_avatar_upload_is_sanitised_and_attached(creator: Any, fake_storage: Any
     with Image.open(io.BytesIO(stored)) as img:
         assert img.format == "WEBP" and not img.getexif()  # EXIF/GPS stripped
     assert ("private", key) not in fake_storage.objects  # staging copy removed
-    assert creator.get("/v1/creators/me/").json()["data"]["avatarUrl"] == out["url"]
+    me_avatar = creator.get("/v1/creators/me/").json()["data"]["avatarUrl"]
+    assert me_avatar and "/v1/media/signed/?" in me_avatar
+    assert creator.get(me_avatar)["Location"].startswith("https://storage.test/signed/public-media/")
 
 
 def test_fake_image_is_rejected(creator: Any, fake_storage: Any) -> None:

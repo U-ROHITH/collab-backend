@@ -1,6 +1,9 @@
+from calendar import monthrange
+from datetime import date
 from typing import Any
 
 from django.db.models import Min, Prefetch, Q, QuerySet
+from django.utils import timezone
 
 from apps.creators.models import ApprovalStatus, Creator, CreatorPackage
 
@@ -16,8 +19,15 @@ def public_creators() -> QuerySet[Creator]:
     return (
         _with_starting_price(Creator.objects.filter(approval_status=ApprovalStatus.APPROVED))
         .filter(Q(user__isnull=True) | Q(user__status=UserStatus.ACTIVE))
+        .exclude(user__status__in=[UserStatus.SUSPENDED, UserStatus.DEACTIVATED])
         .order_by("-featured", "featured_order", "-rating_sum", "-created_at")
     )
+
+
+def _shift_years(ref: date, years: int) -> date:
+    target_year = ref.year + years
+    last_day = monthrange(target_year, ref.month)[1]
+    return date(target_year, ref.month, min(ref.day, last_day))
 
 
 def search_creators(params: dict[str, Any]) -> QuerySet[Creator]:
@@ -36,6 +46,13 @@ def search_creators(params: dict[str, Any]) -> QuerySet[Creator]:
         qs = qs.filter(primary_platform=platform)
     if params.get("verified"):
         qs = qs.filter(verified=True)
+    if gender := params.get("gender"):
+        qs = qs.filter(gender=gender)
+    today = timezone.localdate()
+    if (min_age := params.get("minAge")) is not None:
+        qs = qs.filter(dob__lte=_shift_years(today, -int(min_age)))
+    if (max_age := params.get("maxAge")) is not None:
+        qs = qs.filter(dob__gt=_shift_years(today, -(int(max_age) + 1)))
     if (min_price := params.get("minPrice")) is not None:
         qs = qs.filter(starting_price__gte=min_price)
     if (max_price := params.get("maxPrice")) is not None:
@@ -48,7 +65,13 @@ def search_creators(params: dict[str, Any]) -> QuerySet[Creator]:
 def can_view_creator(viewer: Any, creator: Creator) -> bool:
     """Approved creators are public. Others are visible to themselves, staff/admins, and brands that already
     work with them (bid, offer, order or conversation)."""
-    from apps.identity.models import Role
+    from apps.identity.models import Role, UserStatus
+
+    # Suspended or deactivated creators cannot be viewed by the public or brands
+    if creator.user and creator.user.status in (UserStatus.SUSPENDED, UserStatus.DEACTIVATED):
+        if viewer and getattr(viewer, "is_authenticated", False) and (viewer.is_staff or viewer.role == Role.ADMIN):
+            return True
+        return False
 
     if creator.approval_status == ApprovalStatus.APPROVED:
         return True
@@ -68,7 +91,7 @@ def can_view_creator(viewer: Any, creator: Creator) -> bool:
 def get_public_creator(creator_id: Any, viewer: Any = None) -> Creator | None:
     active = CreatorPackage.objects.filter(active=True)
     creator = (
-        _with_starting_price(Creator.objects.filter(pk=creator_id))
+        _with_starting_price(Creator.objects.filter(pk=creator_id).select_related("user"))
         .prefetch_related(Prefetch("packages", queryset=active, to_attr="active_packages"), "media")
         .first()
     )

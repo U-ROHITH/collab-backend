@@ -4,6 +4,7 @@ from datetime import timedelta
 from typing import Any
 
 import pytest
+from django.test import override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -76,7 +77,7 @@ def test_brand_can_review_once_it_has_approved(
 def test_every_creator_can_browse_open_campaigns(
     make_creator: Any, brand: APIClient, campaign_payload: dict[str, Any], kind: str
 ) -> None:
-    brand.post("/v1/campaigns/", campaign_payload, format="json")
+    cid = brand.post("/v1/campaigns/", campaign_payload, format="json").json()["data"]["id"]
     creator = {
         "approved": lambda: make_creator("A"),
         "pending": lambda: make_creator("P", approved=False),
@@ -84,7 +85,16 @@ def test_every_creator_can_browse_open_campaigns(
     }[kind]()
     resp = creator.get("/v1/campaigns/")
     assert resp.status_code == 200, resp.json()
-    assert len(resp.json()["data"]) == 1
+    if kind == "no_kyc":
+        # Unverified creators see empty list on /v1/campaigns/ and 403 KYC_REQUIRED on detail when CREATOR_KYC_ENFORCED
+        assert resp.json()["data"] == []
+        detail = creator.get(f"/v1/campaigns/{cid}/")
+        assert detail.status_code == 403 and detail.json()["error"]["code"] == "KYC_REQUIRED"
+        with override_settings(CREATOR_KYC_ENFORCED=False):
+            unblocked = creator.get("/v1/campaigns/")
+            assert unblocked.status_code == 200 and len(unblocked.json()["data"]) == 1
+    else:
+        assert len(resp.json()["data"]) == 1
 
 
 def test_suspended_account_gets_a_clear_403(creator: APIClient) -> None:

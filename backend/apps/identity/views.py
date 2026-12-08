@@ -5,13 +5,15 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from rest_framework_simplejwt.exceptions import TokenError
+from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
+from rest_framework_simplejwt.serializers import TokenRefreshSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenRefreshView
 
 from apps.core.exceptions import DomainError
 from apps.identity import services
 from apps.identity.admin_auth_views import AdminLoginView, AdminLogoutView, AdminMfaVerifyView
+from apps.identity.models import User, UserStatus
 
 __all__ = ["AdminLoginView", "AdminLogoutView", "AdminMfaVerifyView"]
 from apps.identity.serializers import (
@@ -19,12 +21,15 @@ from apps.identity.serializers import (
     GoogleSignInInput,
     LoginInput,
     MeOutput,
+    MeUpdateInput,
     OtpRequestInput,
     OtpRequestOutput,
     OtpVerifyInput,
     PasswordChangeInput,
     PasswordResetInput,
     RefreshInput,
+    RegisterInput,
+    SelfDeleteInput,
     SignupCompleteInput,
 )
 
@@ -81,6 +86,34 @@ class GoogleSignInView(APIView):
         result = services.google_sign_in(id_token=data.validated_data["idToken"], role=data.validated_data.get("role"))
         return Response(
             AuthTokensOutput({"access": result.access, "refresh": result.refresh, "user": result.user}).data
+        )
+
+
+class RegisterView(APIView):
+    """POST {email, phone?, password, confirmPassword, role, fullName, brandName | displayName}
+    -> {access, refresh, user}."""
+
+    authentication_classes: list = []
+    permission_classes = [AllowAny]
+    throttle_scope = "login"
+
+    @extend_schema(request=RegisterInput, responses={201: AuthTokensOutput})
+    def post(self, request: Request) -> Response:
+        data = RegisterInput(data=request.data)
+        data.is_valid(raise_exception=True)
+        v = data.validated_data
+        result = services.register_with_password(
+            email=v["email"],
+            phone=v.get("phone"),
+            password=v["password"],
+            role=v["role"],
+            full_name=v["fullName"],
+            brand_name=v.get("brandName", ""),
+            display_name=v.get("displayName", ""),
+        )
+        return Response(
+            AuthTokensOutput({"access": result.access, "refresh": result.refresh, "user": result.user}).data,
+            status=status.HTTP_201_CREATED,
         )
 
 
@@ -152,9 +185,24 @@ class PasswordResetView(APIView):
         )
 
 
+class _ActiveUserTokenRefreshSerializer(TokenRefreshSerializer):
+    """Reject deleted, deactivated, or suspended accounts cleanly instead of leaking User.DoesNotExist."""
+
+    def validate(self, attrs: dict) -> dict:
+        try:
+            refresh = self.token_class(attrs["refresh"])
+            user = User.objects.filter(pk=refresh.get("sub")).only("id", "status").first()
+            if user is None or user.status in (UserStatus.DEACTIVATED, UserStatus.SUSPENDED):
+                raise InvalidToken("This account is no longer active.")
+            return super().validate(attrs)
+        except User.DoesNotExist:
+            raise InvalidToken("This account is no longer active.") from None
+
+
 class TokenRefreshEnvelopeView(TokenRefreshView):
     """POST {refresh} -> {access, refresh}. Refresh tokens rotate; the old one is blacklisted."""
 
+    serializer_class = _ActiveUserTokenRefreshSerializer
     authentication_classes: list = []
     throttle_scope = "otp_verify"
 
@@ -187,6 +235,21 @@ class MeView(APIView):
     @extend_schema(responses=MeOutput)
     def get(self, request: Request) -> Response:
         return Response(MeOutput(request.user).data)
+
+    @extend_schema(request=MeUpdateInput, responses=MeOutput)
+    def patch(self, request: Request) -> Response:
+        data = MeUpdateInput(data=request.data, context={"user": request.user})
+        data.is_valid(raise_exception=True)
+        v = data.validated_data
+        user = services.update_me(user=request.user, full_name=v.get("fullName"), phone=v.get("phone"))
+        return Response(MeOutput(user).data)
+
+    @extend_schema(request=SelfDeleteInput, responses={204: None})
+    def delete(self, request: Request) -> Response:
+        data = SelfDeleteInput(data=request.data or {})
+        data.is_valid(raise_exception=True)
+        services.delete_self_account(user=request.user, reason=data.validated_data.get("reason", ""))
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class SignupCompleteView(APIView):

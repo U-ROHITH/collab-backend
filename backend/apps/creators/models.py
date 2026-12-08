@@ -54,6 +54,8 @@ class Creator(BaseModel):
     avatar_url = models.URLField(max_length=500, blank=True)
     dob = models.DateField(null=True, blank=True)
     gender = models.CharField(max_length=40, blank=True)
+    phone = models.CharField(max_length=16, blank=True, default="")
+    portfolio = models.JSONField(default=list, blank=True)
     social_media_links = models.JSONField(default=dict, blank=True)
     social_accounts = models.JSONField(default=list, blank=True)
     # {platform: {followersCount, engagementRate, avgViews}} entered by the creator; handles live in
@@ -65,6 +67,7 @@ class Creator(BaseModel):
     featured = models.BooleanField(default=False, db_index=True)
     featured_order = models.PositiveIntegerField(default=0, db_index=True)
     tags = models.JSONField(default=list, blank=True)
+    upi_id = models.CharField(max_length=320, blank=True, default="")
 
     class Meta:
         ordering = ("-created_at",)

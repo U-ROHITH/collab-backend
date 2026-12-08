@@ -25,8 +25,8 @@ class IdType(models.TextChoices):
 class KycProfile(BaseModel):
     """One per user (brand owner or creator).
 
-    Full PAN and bank account number are stored only as AES-GCM ciphertext (apps.core.crypto);
-    the API and admin show the last 4 digits. The ID document lives in the private bucket.
+    Full PAN, bank account number, and UPI ID are stored only as AES-GCM ciphertext (apps.core.crypto);
+    the API and admin show masked values. The ID document lives in the private bucket.
     """
 
     user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="kyc")
@@ -45,6 +45,9 @@ class KycProfile(BaseModel):
     bank_account_last4 = models.CharField(max_length=4, blank=True)
     bank_account_ciphertext = models.TextField(blank=True)
     bank_ifsc = models.CharField(max_length=11, blank=True)
+    payout_method = models.CharField(max_length=16, blank=True, default="")
+    upi_id_masked = models.CharField(max_length=120, blank=True)
+    upi_id_ciphertext = models.TextField(blank=True)
 
     submitted_at = models.DateTimeField(null=True, blank=True)
     reviewed_at = models.DateTimeField(null=True, blank=True)
@@ -71,8 +74,12 @@ class KycProfile(BaseModel):
         return bool(self.id_type and self.id_document_id)
 
     @property
+    def upi_done(self) -> bool:
+        return bool(self.upi_id_ciphertext)
+
+    @property
     def bank_done(self) -> bool:
-        return bool(self.bank_account_ciphertext)
+        return bool(self.bank_account_ciphertext or self.upi_id_ciphertext)
 
     def __str__(self) -> str:
         return f"KYC {self.user} ({self.status})"

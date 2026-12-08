@@ -10,6 +10,7 @@ urlpatterns = [
     path("orders/<uuid:order_id>/deliverables/", views.DeliverablesView.as_view()),
     path("orders/<uuid:order_id>/revisions/", views.RevisionView.as_view()),
     path("orders/<uuid:order_id>/approve/", views.ApproveView.as_view()),
+    path("orders/<uuid:order_id>/payment-claim/", views.PaymentClaimView.as_view(), name="order-payment-claim"),
     path("orders/<uuid:order_id>/cancel/", views.CancelView.as_view()),
     path("orders/<uuid:order_id>/disputes/", views.DisputeView.as_view()),
     path(

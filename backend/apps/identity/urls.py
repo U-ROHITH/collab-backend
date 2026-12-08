@@ -6,6 +6,7 @@ urlpatterns = [
     path("otp/request/", views.OtpRequestView.as_view()),
     path("otp/verify/", views.OtpVerifyView.as_view()),
     path("google/", views.GoogleSignInView.as_view()),
+    path("register/", views.RegisterView.as_view()),
     path("login/", views.LoginView.as_view()),
     path("password/reset/", views.PasswordResetView.as_view()),
     path("password/change/", views.PasswordChangeView.as_view()),

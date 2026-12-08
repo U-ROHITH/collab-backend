@@ -2,6 +2,7 @@ from typing import Any
 
 from rest_framework import serializers
 
+from apps.brands.serializers import BrandBriefSerializer
 from apps.campaigns.models import Bid, BidStatus, Campaign, CampaignStatus
 from apps.core.dates import EndOfDayDateField, LocalDateField
 from apps.core.parties import creator_public
@@ -11,14 +12,8 @@ from apps.creators.serializers import money
 from apps.identity.models import Role
 
 
-class CampaignModerationOutput(serializers.Serializer):
-    status = serializers.CharField()
-    reason = serializers.CharField(allow_null=True)
-    changedFields = serializers.ListField(child=serializers.CharField(), default=list)  # noqa: N815
-
-
 class CampaignOutput(serializers.ModelSerializer):
-    """Creators bid blind: `brand` is null for creators. They learn the brand once an order exists.
+    """Campaign serializer for creators, brands, and public listing.
     With context["guest"] (signed-out, mid-signup, unapproved creator) `brief` and `usageRights` are null."""
 
     brand = serializers.SerializerMethodField()
@@ -76,10 +71,9 @@ class CampaignOutput(serializers.ModelSerializer):
         }
 
     def get_brand(self, obj: Campaign) -> dict[str, Any] | None:
-        request = self.context.get("request")
-        if request is None or getattr(request.user, "role", None) != Role.BRAND:
+        if not getattr(obj, "brand_id", None) or getattr(obj, "brand", None) is None:
             return None
-        return {"id": str(obj.brand_id), "name": obj.brand.name, "logoUrl": obj.brand.logo_url}
+        return BrandBriefSerializer(obj.brand).data
 
     def get_bidCount(self, obj: Campaign) -> int:  # noqa: N802
         """Bids that weren't withdrawn. Lists annotate `bid_count`; single objects fall back to a count."""
@@ -112,11 +106,18 @@ class CampaignInput(StrictSerializer):
     brief = serializers.CharField(max_length=5000)
     platform = serializers.ChoiceField(choices=Platform.choices)
     deliverables = serializers.CharField(max_length=200)
-    budgetMin = MoneyField()  # noqa: N815
-    budgetMax = MoneyField()  # noqa: N815
+    budgetMin = MoneyField(min_value=100_000, max_value=100_000_000)  # noqa: N815
+    budgetMax = MoneyField(min_value=100_000, max_value=100_000_000)  # noqa: N815
     closesAt = EndOfDayDateField(help_text="YYYY-MM-DD; bidding closes at the end of that day (IST)")  # noqa: N815
     status = serializers.ChoiceField(choices=[CampaignStatus.DRAFT, CampaignStatus.OPEN], default=CampaignStatus.OPEN)
     usageRights = UsageRightsSerializer()  # noqa: N815
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        b_min = attrs.get("budgetMin")
+        b_max = attrs.get("budgetMax")
+        if b_min is not None and b_max is not None and b_min > b_max:
+            raise serializers.ValidationError({"budgetMin": ["Minimum budget cannot exceed maximum budget."]})
+        return attrs
 
 
 class BidOutput(serializers.ModelSerializer):
@@ -150,7 +151,7 @@ class BidOutput(serializers.ModelSerializer):
 
 
 class BidInput(StrictSerializer):
-    price = MoneyField()
+    price = MoneyField(min_value=100_000, max_value=100_000_000)
     message = serializers.CharField(max_length=2000)
     expectedViews = serializers.IntegerField(min_value=0, required=False, allow_null=True)  # noqa: N815
     deliveryDays = serializers.IntegerField(min_value=1, max_value=90)  # noqa: N815

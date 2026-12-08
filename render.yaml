@@ -16,7 +16,7 @@ services:
       - key: DJANGO_SETTINGS_MODULE
         value: config.settings.production
       - key: DJANGO_ALLOWED_HOSTS
-        value: collab-api-ewju.onrender.com   # health checks bypass host validation (HealthCheckMiddleware)
+        value: collab-api-ewju.onrender.com,api.linkloom.burntstack.in,linkloom.burntstack.in   # health checks bypass host validation (HealthCheckMiddleware)
       - key: DJANGO_SECRET_KEY
         sync: false            # set a 64+ char value (generateValue gives 44 chars; prod requires 50+)
       - key: JWT_SIGNING_KEY
@@ -34,12 +34,18 @@ services:
       - key: CORS_ALLOW_ALL_ORIGINS
         value: "false"
       - key: CORS_ALLOWED_ORIGINS
-        value: https://linkloom-frontend.vercel.app
-      - key: CORS_ALLOWED_ORIGIN_REGEXES
-        value: ^https://linkloom-frontend-[a-z0-9-]+\.vercel\.app$   # Vercel previews
+        value: https://linkloom.burntstack.in,https://linkloom-orcin.vercel.app
+      - key: CSRF_TRUSTED_ORIGINS
+        value: https://linkloom.burntstack.in,https://api.linkloom.burntstack.in,https://linkloom-orcin.vercel.app
       - key: TWO_FACTOR_API_KEY
         sync: false
       - key: RESEND_API_KEY
         sync: false
       - key: RESEND_FROM_EMAIL
+        sync: false
+      - key: RAZORPAY_KEY_ID
+        sync: false
+      - key: RAZORPAY_KEY_SECRET
+        sync: false
+      - key: RAZORPAY_WEBHOOK_SECRET
         sync: false

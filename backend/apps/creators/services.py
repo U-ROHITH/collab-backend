@@ -21,6 +21,8 @@ _PROFILE_FIELDS = {
     "gender": "gender",
     "avatarUrl": "avatar_url",
     "avatar": "avatar_url",
+    "upiId": "upi_id",
+    "portfolio": "portfolio",
 }
 _PACKAGE_FIELDS = {
     "title": "title",
@@ -40,7 +42,12 @@ def _unique_slug(name: str) -> str:
 
 
 def create_creator_for_user(*, user: User, display_name: str) -> Creator:
-    return Creator.objects.create(user=user, display_name=display_name, slug=_unique_slug(display_name))
+    return Creator.objects.create(
+        user=user,
+        display_name=display_name,
+        slug=_unique_slug(display_name),
+        phone=user.phone or "",
+    )
 
 
 def _merge_platforms(creator: Creator, social_links: dict[str, Any], platforms: dict[str, Any]) -> dict[str, Any]:
@@ -87,6 +94,7 @@ def update_creator_profile(*, creator: Creator, data: dict[str, Any]) -> Creator
     languages = data.pop("languages", _SENTINEL)
     platforms = data.pop("platforms", _SENTINEL)
     explicit_follower_count = data.pop("followerCount", _SENTINEL)
+    phone = data.pop("phone", _SENTINEL)
 
     social_links = dict(creator.social_media_links or {})
     if languages is not _SENTINEL:
@@ -140,8 +148,42 @@ def update_creator_profile(*, creator: Creator, data: dict[str, Any]) -> Creator
         update_fields.append("follower_count")
     update_fields.append("updated_at")
 
-    creator.save(update_fields=update_fields)
+    with transaction.atomic():
+        if phone is not _SENTINEL and creator.user:
+            from apps.identity.services import update_user_phone
+
+            update_user_phone(user=creator.user, raw_phone=phone)
+            creator.phone = creator.user.phone or ""
+            if "phone" not in update_fields:
+                update_fields.append("phone")
+        creator.save(update_fields=update_fields)
+        if "upi_id" in changes and creator.user_id:
+            _sync_creator_upi_to_kyc(creator)
     return creator
+
+
+def _sync_creator_upi_to_kyc(creator: Creator) -> None:
+    """Sync creator profile upi_id into an editable KycProfile without altering KYC status."""
+    from apps.core import crypto
+    from apps.kyc.models import KycProfile, KycStatus
+    from apps.kyc.services import mask_upi
+
+    editable = (KycStatus.NOT_STARTED, KycStatus.IN_PROGRESS, KycStatus.REJECTED, KycStatus.ACTION_NEEDED)
+    kyc = KycProfile.objects.filter(user_id=creator.user_id).first()
+    if kyc is None or kyc.status not in editable:
+        return
+    upi = (creator.upi_id or "").strip()
+    if upi:
+        kyc.upi_id_masked = mask_upi(upi)
+        kyc.upi_id_ciphertext = crypto.encrypt(upi, context=f"kyc.upi:{creator.user_id}")
+        if not kyc.payout_method:
+            kyc.payout_method = "upi"
+        kyc.save(update_fields=["upi_id_masked", "upi_id_ciphertext", "payout_method", "updated_at"])
+    elif kyc.payout_method == "upi" and not kyc.bank_account_ciphertext:
+        kyc.upi_id_masked = ""
+        kyc.upi_id_ciphertext = ""
+        kyc.payout_method = ""
+        kyc.save(update_fields=["upi_id_masked", "upi_id_ciphertext", "payout_method", "updated_at"])
 
 
 def set_approval(*, actor: User, creator_id: UUID, status: str) -> Creator:

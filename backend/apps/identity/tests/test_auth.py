@@ -191,3 +191,60 @@ def test_no_fixed_code_without_both_settings(anon: APIClient, sent_codes: list[s
     settings.OTP_TEST_CODE = ""
     _request(anon, TEST_PHONE)
     assert len(sent_codes) == 1  # falls back to a real SMS
+
+
+def test_register_without_phone_succeeds_for_multiple_users(anon: APIClient) -> None:
+    payload = {
+        "email": "rakeshkurapati0318@gmail.com",
+        "password": "Lucky0318?",
+        "confirmPassword": "Lucky0318?",
+        "role": "creator",
+        "fullName": "Lucky",
+        "displayName": "Lucky Creates",
+    }
+    r1 = anon.post("/v1/auth/register/", payload, format="json")
+    assert r1.status_code == 201, r1.json()
+    d1 = r1.json()["data"]
+    assert d1["access"] and d1["refresh"]
+    assert d1["user"]["email"] == "rakeshkurapati0318@gmail.com"
+    assert d1["user"]["phone"] is None
+
+    # Second phoneless user (with blank/null phone) must also succeed without unique phone collision
+    r2 = anon.post(
+        "/v1/auth/register/",
+        {**payload, "email": "second.phoneless@example.com", "phone": ""},
+        format="json",
+    )
+    assert r2.status_code == 201, r2.json()
+    assert r2.json()["data"]["user"]["phone"] is None
+
+    r3 = anon.post(
+        "/v1/auth/register/",
+        {**payload, "email": "third.phoneless@example.com", "phone": None},
+        format="json",
+    )
+    assert r3.status_code == 201, r3.json()
+    assert r3.json()["data"]["user"]["phone"] is None
+
+
+def test_register_with_valid_and_invalid_phone(anon: APIClient) -> None:
+    base = {
+        "email": "validphone@example.com",
+        "password": "Lucky0318?",
+        "confirmPassword": "Lucky0318?",
+        "role": "brand",
+        "fullName": "Asha Nair",
+    }
+    ok_resp = anon.post("/v1/auth/register/", {**base, "phone": "98765 43210"}, format="json")
+    assert ok_resp.status_code == 201, ok_resp.json()
+    assert ok_resp.json()["data"]["user"]["phone"] == "+919876543210"
+
+    bad_resp = anon.post(
+        "/v1/auth/register/",
+        {**base, "email": "invalidphone@example.com", "phone": "12345"},
+        format="json",
+    )
+    assert bad_resp.status_code == 400, bad_resp.json()
+    body = bad_resp.json()
+    assert body["error"]["code"] == "VALIDATION_ERROR"
+    assert "phone" in body["error"]["details"]

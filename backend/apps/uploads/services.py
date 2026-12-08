@@ -46,7 +46,9 @@ def _public_bucket() -> str:
     return settings.STORAGE_PUBLIC_BUCKET
 
 
-def create_upload(*, user: User, kind: str, content_type: str, size: int) -> tuple[Upload, str]:
+def create_upload(
+    *, user: User, kind: str, content_type: str, size: int, original_filename: str = ""
+) -> tuple[Upload, str]:
     rule = RULES[kind]
     if rule.role and user.role != rule.role:
         raise DomainError("This upload type isn't available for your account.", code="UPLOAD_KIND_NOT_ALLOWED")
@@ -84,6 +86,7 @@ def create_upload(*, user: User, kind: str, content_type: str, size: int) -> tup
         declared_content_type=content_type,
         declared_size=size,
         staging_key=staging_key,
+        original_filename=original_filename,
     )
     return upload, url
 
@@ -157,6 +160,9 @@ def _attach_profile_image(user: User, upload: Upload) -> None:
                 Brand.objects.filter(owner=user).update(logo_url=upload.public_url)
         elif upload.kind == UploadKind.BRAND_LOGO:
             Brand.objects.filter(owner=user).update(logo_url=upload.public_url)
+            from apps.core.public_cache import invalidate
+
+            invalidate()
         elif upload.kind == UploadKind.GALLERY:
             creator = Creator.objects.select_for_update().get(user=user)
             if creator.media.count() >= settings.GALLERY_MAX_ITEMS:
@@ -191,6 +197,14 @@ def can_access(user: User, upload: Upload) -> bool:
         from apps.messaging.models import Message
 
         return Message.objects.filter(attachment=upload, conversation__in=conversations_for(user)).exists()
+    if upload.kind == UploadKind.SUPPORT_ATTACHMENT:
+        from apps.support.models import SupportMessage
+
+        return SupportMessage.objects.filter(
+            ticket__user=user,
+            internal=False,
+            attachment_ids__contains=[str(upload.id)],
+        ).exists()
     return bool(upload.public_url)
 
 
@@ -215,6 +229,10 @@ def download_url(*, user: User, upload_id: UUID) -> dict[str, Any]:
         )
 
     if upload.public_url:
+        if upload.kind in (UploadKind.AVATAR, UploadKind.BRAND_LOGO):
+            from apps.core.media import media_ttl_seconds, sign_media_url
+
+            return {"url": sign_media_url(upload.public_url), "expiresIn": media_ttl_seconds()}
         return {"url": upload.public_url, "expiresIn": None}
     try:
         url = storage.signed_download_url(upload.bucket, upload.storage_key, SIGNED_DOWNLOAD_TTL)

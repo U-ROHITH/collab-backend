@@ -49,7 +49,7 @@ class CampaignListCreateView(ListAPIView):
         query.is_valid(raise_exception=True)
         filters = query.validated_data
         user = self.request.user
-        qs = services.campaigns_listed_for(user).select_related("brand")
+        qs = services.campaigns_listed_for(user).select_related("brand", "brand__owner")
         if (s := filters.get("status")) and getattr(user, "role", None) == Role.BRAND:
             qs = qs.filter(status=s)
         return services.with_bid_count(services.filter_campaigns(qs, filters))
@@ -61,6 +61,7 @@ class CampaignListCreateView(ListAPIView):
     def post(self, request: Request) -> Response:
         if not IsBrand().has_permission(request, self):
             raise NotFound()
+        require_kyc(request.user)
         data = CampaignInput(data=request.data)
         data.is_valid(raise_exception=True)
         campaign = services.create_campaign(brand=my_brand(request), data=data.validated_data)
@@ -76,7 +77,10 @@ class CampaignDetailView(APIView):
     @extend_schema(responses=CampaignOutput)
     @cache_for_guests
     def get(self, request: Request, campaign_id: UUID) -> Response:
-        qs = services.with_bid_count(services.campaigns_listed_for(request.user).select_related("brand"))
+        if getattr(request.user, "role", None) == Role.CREATOR:
+            require_kyc(request.user)
+        listed = services.campaigns_listed_for(request.user).select_related("brand", "brand__owner")
+        qs = services.with_bid_count(listed)
         campaign = qs.filter(pk=campaign_id).first()
         if campaign is None:
             raise NotFound()
@@ -132,16 +136,22 @@ class BidListCreateView(ListAPIView):
 
     def get_queryset(self):  # type: ignore[no-untyped-def]
         user = self.request.user
-        qs = Bid.objects.select_related("creator").filter(campaign_id=self.kwargs["campaign_id"])
+        qs = Bid.objects.select_related("creator", "creator__user").filter(campaign_id=self.kwargs["campaign_id"])
         if user.role == Role.BRAND:
-            return qs.filter(campaign__brand__owner=user)
+            from apps.identity.models import UserStatus
+
+            return qs.filter(campaign__brand__owner=user).exclude(
+                creator__user__status__in=[UserStatus.SUSPENDED, UserStatus.DEACTIVATED]
+            )
         return qs.filter(creator__user=user)
 
     @extend_schema(request=BidInput, responses={201: BidOutput})
     def post(self, request: Request, campaign_id: UUID) -> Response:
-        if not IsApprovedCreator().has_permission(request, self):
+        if not IsCreator().has_permission(request, self):
             raise NotFound()
         require_kyc(request.user)
+        if not IsApprovedCreator().has_permission(request, self):
+            raise NotFound()
         data = BidInput(data=request.data)
         data.is_valid(raise_exception=True)
         bid = services.create_bid(creator=request.user.creator, campaign_id=campaign_id, data=data.validated_data)
@@ -177,5 +187,6 @@ class BidSelectView(APIView):
 
     @extend_schema(request=None, responses={201: OrderOutput})
     def post(self, request: Request, campaign_id: UUID, bid_id: UUID) -> Response:
+        require_kyc(request.user)
         order = services.select_bid(actor=request.user, brand=my_brand(request), campaign_id=campaign_id, bid_id=bid_id)
         return Response(OrderOutput(order, context={"request": request}).data, status=status.HTTP_201_CREATED)

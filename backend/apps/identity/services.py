@@ -20,7 +20,7 @@ from rest_framework.exceptions import ValidationError
 from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from apps.core.exceptions import Conflict, DomainError, Forbidden, TooManyRequests
+from apps.core.exceptions import Conflict, DomainError, Forbidden, NotFound, TooManyRequests
 from apps.identity import google, providers
 from apps.identity.models import AdminRole, AuditLog, OtpChallenge, OtpChannel, OtpPurpose, Role, User, UserStatus
 
@@ -48,13 +48,21 @@ class AuthInvalid(DomainError):
     message = "Incorrect email/phone or password. If you signed up with a code, sign in with a code and set a password."
 
 
+def normalize_phone(raw: str) -> str:
+    """Normalize an Indian 10-digit mobile number to E.164 (+91XXXXXXXXXX), raising INVALID_PHONE otherwise."""
+    digits = re.sub(r"[\s\-()]", "", (raw or "").strip())
+    if len(digits) == 11 and digits.startswith("0"):
+        digits = digits[1:]
+    m = _INDIAN_MOBILE.match(digits)
+    if not m:
+        raise DomainError("Enter a valid 10-digit Indian mobile number.", code="INVALID_PHONE")
+    return f"+91{m.group(1)}"
+
+
 def normalize_destination(channel: str, raw: str) -> str:
     raw = raw.strip()
     if channel == OtpChannel.SMS:
-        m = _INDIAN_MOBILE.match(re.sub(r"[\s\-()]", "", raw))
-        if not m:
-            raise DomainError("Enter a valid 10-digit Indian mobile number.", code="INVALID_PHONE")
-        return f"+91{m.group(1)}"
+        return normalize_phone(raw)
     return raw.lower()
 
 
@@ -383,6 +391,108 @@ def _set_password_everywhere(user: User, password: str, *, action: str) -> None:
     user.password = locked.password
 
 
+def update_user_phone(*, user: User, raw_phone: str | None) -> User:
+    """Validate, normalize, and update a user's mobile number, enforcing global uniqueness (cannot be cleared)."""
+    norm_phone = normalize_phone(raw_phone or "")
+
+    try:
+        with transaction.atomic():
+            locked = User.objects.select_for_update().get(pk=user.pk)
+            if locked.phone == norm_phone:
+                user.phone = norm_phone
+                return user
+            if User.objects.filter(phone=norm_phone).exclude(pk=locked.pk).exists():
+                raise Conflict("An account with this mobile number already exists.", code="USER_EXISTS")
+            locked.phone = norm_phone
+            locked.save(update_fields=["phone", "updated_at"])
+            from apps.brands.models import Brand
+            from apps.creators.models import Creator
+
+            Creator.objects.filter(user=locked).update(phone=norm_phone)
+            Brand.objects.filter(owner=locked).update(phone=norm_phone)
+            AuditLog.objects.create(
+                actor=locked,
+                action="user.phone_updated",
+                entity_type="user",
+                entity_id=str(locked.pk),
+                metadata={"hasPhone": True},
+            )
+    except IntegrityError:
+        raise Conflict("An account with this mobile number already exists.", code="USER_EXISTS") from None
+
+    user.phone = norm_phone
+    return user
+
+
+def update_me(*, user: User, full_name: str | None = None, phone: str | None = None) -> User:
+    """Update caller's own basic identity fields (`phone`, `fullName`) atomically."""
+    with transaction.atomic():
+        if phone is not None:
+            update_user_phone(user=user, raw_phone=phone)
+        if full_name is not None:
+            locked = User.objects.select_for_update().get(pk=user.pk)
+            locked.full_name = full_name
+            locked.save(update_fields=["full_name", "updated_at"])
+            user.full_name = full_name
+    return user
+
+
+def register_with_password(
+    *,
+    email: str,
+    phone: str | None = None,
+    password: str,
+    role: str,
+    full_name: str,
+    brand_name: str = "",
+    display_name: str = "",
+) -> AuthResult:
+    """Create a user and matching Brand/Creator profile atomically without Email OTP verification."""
+    from apps.brands.services import create_brand_for_user
+    from apps.creators.services import create_creator_for_user
+
+    if role not in (Role.BRAND, Role.CREATOR):
+        raise DomainError("Invalid role.", code="INVALID_ROLE")
+
+    norm_email = email.strip().lower()
+    cleaned_phone = (phone or "").strip()
+    norm_phone = normalize_phone(cleaned_phone) if cleaned_phone else None
+    if User.objects.filter(email__iexact=norm_email).exists():
+        raise Conflict("An account with this email already exists.", code="USER_EXISTS")
+    if norm_phone is not None and User.objects.filter(phone=norm_phone).exists():
+        raise Conflict("An account with this mobile number already exists.", code="USER_EXISTS")
+
+    try:
+        with transaction.atomic():
+            user = User.objects.create_user(
+                email=norm_email,
+                phone=norm_phone,
+                password=password,
+                full_name=full_name.strip(),
+                role=role,
+            )
+            if role == Role.BRAND:
+                create_brand_for_user(user=user, name=(brand_name or "").strip() or full_name.strip())
+            else:
+                create_creator_for_user(user=user, display_name=(display_name or "").strip() or full_name.strip())
+            AuditLog.objects.create(
+                actor=user,
+                action="user.registered",
+                entity_type="user",
+                entity_id=str(user.pk),
+                metadata={"role": role},
+            )
+    except IntegrityError:
+        if User.objects.filter(email__iexact=norm_email).exists():
+            raise Conflict("An account with this email already exists.", code="USER_EXISTS") from None
+        if norm_phone is not None:
+            raise Conflict("An account with this mobile number already exists.", code="USER_EXISTS") from None
+        raise
+
+    user = User.objects.select_related("brand", "creator", "kyc").get(pk=user.pk)
+    return issue_tokens(user, method="password")
+
+
 def complete_signup(
     *,
     user: User,
@@ -606,21 +716,210 @@ def grant_admin(*, email: str, password: str, admin_role: str = AdminRole.SUPER_
     return user
 
 
-def delete_user_completely(*, user: User) -> None:
+def admin_set_password(
+    *,
+    admin: User | None,
+    target_user: User,
+    password: str,
+    reason: str = "",
+    note: str = "",
+) -> dict[str, str]:
+    """Directly reset a user's password as an administrator, revoking all active sessions."""
+    from apps.notifications.services import notify
+
+    with transaction.atomic():
+        locked = User.objects.select_for_update().get(pk=target_user.pk)
+        locked.set_password(password)
+        locked.save(update_fields=["password", "updated_at"])
+        revoke_all_sessions(locked)
+
+        detail: dict[str, Any] = {"mode": "direct"}
+        if reason:
+            detail["reason"] = reason
+        if note:
+            detail["note"] = note
+        audit = record_audit(admin=admin, action="account.password_reset", target=locked, detail=detail)
+
+    notify(
+        user_id=target_user.id,
+        type="password_reset_completed",
+        title="Password Reset",
+        body="An administrator has reset your account password.",
+        data={},
+    )
+    return audit
+
+
+def anonymise_user(
+    *,
+    user: User,
+    admin: User | None = None,
+    reason: str = "",
+    note: str = "",
+    write_audit: bool = True,
+) -> tuple[User, dict[str, str]]:
+    """Deactivate and scrub all PII from a user account while preserving financial/order history."""
+    from apps.brands.models import Brand, BrandHiddenCreator, BrandList, CartItem
+    from apps.campaigns.models import Bid, BidStatus, Campaign, ModerationStatus
+    from apps.core.public_cache import invalidate
+    from apps.creators.models import ApprovalStatus, Creator, CreatorPackage
+    from apps.kyc.models import KycProfile
+    from apps.notifications.models import Notification
+    from apps.support.models import SupportTicket, TicketStatus, TicketTopic
+
+    now = timezone.now()
+    with transaction.atomic():
+        locked = User.objects.select_for_update().get(pk=user.pk)
+        old_email, old_phone = locked.email, locked.phone
+        revoke_all_sessions(locked)
+
+        if old_email:
+            OtpChallenge.objects.filter(destination__iexact=old_email).delete()
+        if old_phone:
+            OtpChallenge.objects.filter(destination=old_phone).delete()
+
+        KycProfile.objects.filter(user=locked).delete()
+        Notification.objects.filter(user=locked).delete()
+        SupportTicket.objects.filter(
+            user=locked,
+            topic=TicketTopic.ACCOUNT,
+            status__in=[TicketStatus.OPEN, TicketStatus.WAITING_ON_USER],
+        ).update(status=TicketStatus.CLOSED, closed_at=now, updated_at=now)
+
+        creator = Creator.objects.filter(user=locked).first()
+        if creator is not None:
+            creator.display_name = f"Deleted Creator {str(creator.pk)[:8]}"
+            creator.bio = ""
+            creator.avatar_url = ""
+            creator.location = ""
+            creator.upi_id = ""
+            creator.dob = None
+            creator.gender = ""
+            creator.phone = ""
+            creator.portfolio = []
+            creator.social_media_links = {}
+            creator.platform_stats = {}
+            creator.social_accounts = []
+            creator.featured = False
+            creator.featured_order = 0
+            creator.approval_status = ApprovalStatus.REJECTED
+            creator.save()
+            CreatorPackage.objects.filter(creator=creator).update(active=False, updated_at=now)
+            BrandHiddenCreator.objects.filter(creator=creator).delete()
+            Bid.objects.filter(creator=creator, status=BidStatus.PENDING).update(
+                status=BidStatus.WITHDRAWN, updated_at=now
+            )
+
+        brand = Brand.objects.filter(owner=locked).first()
+        if brand is not None:
+            brand.name = f"Deleted Brand {str(brand.pk)[:8]}"
+            brand.website = ""
+            brand.industry = ""
+            brand.logo_url = ""
+            brand.legal_name = ""
+            brand.about = ""
+            brand.location = ""
+            brand.contact_name = ""
+            brand.contact_role = ""
+            brand.phone = ""
+            brand.email = ""
+            brand.instagram = ""
+            brand.linkedin = ""
+            brand.social_links = {}
+            brand.gstin = ""
+            brand.state_code = ""
+            brand.billing_address = {}
+            brand.company_pan = ""
+            brand.cin = ""
+            brand.gstin_status = "unverified"
+            brand.reg_verified = False
+            brand.signatory_name = ""
+            brand.signatory_designation = ""
+            brand.save()
+            BrandHiddenCreator.objects.filter(brand=brand).delete()
+            CartItem.objects.filter(brand=brand).delete()
+            BrandList.objects.filter(brand=brand).delete()
+            Campaign.objects.filter(brand=brand, moderation_status=ModerationStatus.LIVE).update(
+                moderation_status=ModerationStatus.HIDDEN,
+                moderation_reason="Account anonymised",
+                updated_at=now,
+            )
+
+        locked.status = UserStatus.DEACTIVATED
+        locked.email = f"deleted-{locked.pk}@anonymised.local"
+        locked.phone = None
+        locked.full_name = f"Deleted User {str(locked.pk)[:8]}"
+        locked.set_unusable_password()
+        locked.save(update_fields=["status", "email", "phone", "full_name", "password", "updated_at"])
+
+        invalidate()
+
+        detail: dict[str, Any] = {
+            "role": locked.role,
+            **({"reason": reason} if reason else {}),
+            **({"note": note} if note else {}),
+        }
+        audit: dict[str, str] = {}
+        if write_audit:
+            audit = record_audit(admin=admin, action="account.anonymised", target=locked, detail=detail)
+    return locked, audit
+
+
+def delete_or_anonymise_user(
+    *,
+    user: User,
+    admin: User | None = None,
+    mode: str = "auto",
+    reason: str = "",
+    note: str = "",
+) -> dict[str, Any]:
+    """Delete an account without financial records, or anonymise it when orders/payments exist or requested."""
+    if user.is_superuser or (user.role == Role.ADMIN and (not admin or not admin.is_superuser)):
+        raise Forbidden("Administrator accounts cannot be deleted or anonymised here.", code="ADMIN_ACCOUNT_PROTECTED")
+    if admin is not None and user.pk == admin.pk:
+        raise Conflict("You cannot delete your own account.", code="SELF_DELETE_FORBIDDEN")
+
+    if mode == "anonymise":
+        locked, audit = anonymise_user(user=user, admin=admin, reason=reason, note=note)
+        return {"outcome": "anonymised", "deletedUserId": str(locked.pk), "user": locked, "audit": audit}
+
+    uid = str(user.pk)
+    try:
+        delete_user_completely(user=user)
+        audit = record_audit(
+            admin=admin,
+            action="account.deleted",
+            entity_type="user",
+            entity_id=uid,
+            detail={**({"reason": reason} if reason else {}), **({"note": note} if note else {})},
+        )
+        return {"outcome": "deleted", "deletedUserId": uid, "user": None, "audit": audit}
+    except Conflict as exc:
+        if mode == "auto" and exc.code == "USER_HAS_FINANCIAL_RECORDS":
+            locked, audit = anonymise_user(user=user, admin=admin, reason=reason, note=note)
+            return {"outcome": "anonymised", "deletedUserId": uid, "user": locked, "audit": audit}
+        raise
+
+
+def delete_user_completely(*, user: User, write_audit: bool = True) -> None:
     """Erase an account and its personal data (Django admin action).
 
     Refused while the user has orders or payments: those are financial and tax (GST/TDS) records shared with the
-    other party, and they must be kept. Suspend such accounts instead. The audit log is kept too (its actor
-    becomes empty), since it's append-only.
+    other party, and they must be kept. Suspend or anonymise such accounts instead. The audit log is kept too
+    (its actor becomes empty), since it's append-only.
     """
     from apps.brands.models import Brand, BrandList, CartItem
     from apps.campaigns.models import Bid, Campaign
+    from apps.core.public_cache import invalidate
     from apps.creators.models import Creator, CreatorPackage
     from apps.kyc.models import KycProfile
     from apps.messaging.models import Conversation
+    from apps.moderation.models import AbuseReport
     from apps.money.models import CreatorWallet, PaymentReceipt, PaymentSession, WithdrawalRequest
     from apps.offers.models import Offer
     from apps.orders.models import Order
+    from apps.pitches.models import Pitch
+    from apps.support.models import SupportTicket
 
     with transaction.atomic():
         user = User.objects.select_for_update().get(pk=user.pk)
@@ -632,17 +931,26 @@ def delete_user_completely(*, user: User) -> None:
         )
         if has_financial_records:
             raise Conflict(
-                "This account has orders or payments, which must be kept as financial records. Suspend it instead.",
+                "This account has orders or payments, which must be kept as financial records. "
+                "Suspend or anonymise it instead.",
                 code="USER_HAS_FINANCIAL_RECORDS",
             )
 
         # Conversations (and their messages) with this user's profile
         conversations = Q(pk__in=[])
+        pitches = Q(pk__in=[])
         if creator is not None:
             conversations |= Q(creator=creator)
+            pitches |= Q(creator=creator)
         if brand is not None:
             conversations |= Q(brand=brand)
+            pitches |= Q(brand=brand)
         Conversation.objects.filter(conversations).delete()
+        Pitch.objects.filter(pitches).delete()
+
+        SupportTicket.objects.filter(assignee=user).update(assignee=None)
+        SupportTicket.objects.filter(user=user).delete()
+        AbuseReport.objects.filter(reporter=user).delete()
 
         if creator is not None:
             Bid.objects.filter(creator=creator).delete()
@@ -668,13 +976,188 @@ def delete_user_completely(*, user: User) -> None:
         from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
 
         tokens = OutstandingToken.objects.filter(user=user)
-        BlacklistedToken.objects.filter(token__in=tokens).delete()
-        tokens.delete()
+        if tokens.exists():
+            BlacklistedToken.objects.filter(token__in=tokens).delete()
+            tokens.delete()
         if user.email:
             OtpChallenge.objects.filter(destination__iexact=user.email).delete()
         if user.phone:
             OtpChallenge.objects.filter(destination=user.phone).delete()
-        AuditLog.objects.create(
-            actor=None, action="user.erased", entity_type="user", entity_id=str(user.pk), metadata={}
-        )
+        if creator is not None or brand is not None:
+            invalidate()
+        if write_audit:
+            AuditLog.objects.create(
+                actor=None, action="user.erased", entity_type="user", entity_id=str(user.pk), metadata={}
+            )
         user.delete()  # notifications, uploads and the rest cascade
+
+
+def _assert_no_open_obligations(user: User) -> tuple[Any | None, Any | None]:
+    """Raise 409 OPEN_OBLIGATIONS_EXIST if the user has open orders or pending payouts."""
+    from apps.brands.models import Brand
+    from apps.creators.models import Creator
+    from apps.money.models import WithdrawalRequest
+    from apps.orders.models import Order, OrderStatus
+
+    open_order_statuses = (
+        OrderStatus.AWAITING_PAYMENT,
+        OrderStatus.FUNDED,
+        OrderStatus.DRAFT_SUBMITTED,
+        OrderStatus.REVISION_REQUESTED,
+        OrderStatus.APPROVED,
+        OrderStatus.REFUND_PENDING,
+        OrderStatus.DISPUTED,
+    )
+    pending_payout_statuses = ("pending", "processing")
+
+    creator = Creator.objects.filter(user=user).only("id").first()
+    brand = Brand.objects.filter(owner=user).only("id").first()
+
+    if creator is not None:
+        open_order = (
+            Order.objects.filter(creator=creator, status__in=open_order_statuses).only("id", "status").first()
+        )
+        if open_order is not None:
+            raise Conflict(
+                f"Cannot delete user with open order {open_order.id} ({open_order.status}).",
+                code="OPEN_OBLIGATIONS_EXIST",
+            )
+        pending_payout = (
+            WithdrawalRequest.objects.filter(creator=creator, status__in=pending_payout_statuses)
+            .only("id", "status")
+            .first()
+        )
+        if pending_payout is not None:
+            raise Conflict(
+                f"Cannot delete user with pending payout {pending_payout.id} ({pending_payout.status}).",
+                code="OPEN_OBLIGATIONS_EXIST",
+            )
+
+    if brand is not None:
+        open_order = Order.objects.filter(brand=brand, status__in=open_order_statuses).only("id", "status").first()
+        if open_order is not None:
+            raise Conflict(
+                f"Cannot delete user with open order {open_order.id} ({open_order.status}).",
+                code="OPEN_OBLIGATIONS_EXIST",
+            )
+
+    return creator, brand
+
+
+def delete_self_account(*, user: User, reason: str = "") -> str:
+    """Delete or anonymise the authenticated user's own account and revoke all sessions."""
+    uid = str(user.pk)
+    with transaction.atomic():
+        locked = User.objects.select_for_update().get(pk=user.pk)
+        if locked.role == Role.ADMIN or locked.is_staff or locked.is_superuser:
+            raise Forbidden("Administrator accounts cannot be self-deleted.", code="ADMIN_ACCOUNT_PROTECTED")
+
+        creator, brand = _assert_no_open_obligations(locked)
+        outcome = "deleted"
+        try:
+            delete_user_completely(user=locked, write_audit=False)
+        except Conflict as exc:
+            if exc.code != "USER_HAS_FINANCIAL_RECORDS":
+                raise
+            anonymise_user(
+                user=locked,
+                admin=None,
+                reason=reason or "Self-service account deletion",
+                write_audit=False,
+            )
+            outcome = "anonymised"
+
+        metadata: dict[str, Any] = {
+            "userId": uid,
+            "outcome": outcome,
+            "deletedAt": timezone.now().isoformat(),
+        }
+        if reason:
+            metadata["reason"] = reason
+        if creator is not None:
+            metadata["creatorId"] = str(creator.pk)
+        if brand is not None:
+            metadata["brandId"] = str(brand.pk)
+
+        AuditLog.objects.create(
+            actor=None,
+            action="account.self_deleted",
+            entity_type="user",
+            entity_id=uid,
+            metadata=metadata,
+        )
+        return outcome
+
+
+def super_admin_delete_user(
+    *,
+    raw_id: UUID,
+    resolved_user_id: UUID,
+    admin: User,
+    reason: str,
+    idempotency_key: str = "",
+) -> None:
+    """Super-admin user deletion with obligation guard, session revocation, and idempotent auditing."""
+    def _already_deleted() -> bool:
+        if AuditLog.objects.filter(
+            entity_type="user",
+            entity_id=str(resolved_user_id),
+            action="account.deleted",
+        ).exists():
+            return True
+        return (
+            AuditLog.objects.filter(action="account.deleted")
+            .filter(
+                Q(entity_id=str(raw_id))
+                | Q(metadata__targetId=str(raw_id))
+                | Q(metadata__creatorId=str(raw_id))
+                | Q(metadata__brandId=str(raw_id))
+            )
+            .exists()
+        )
+
+    with transaction.atomic():
+        locked = User.objects.select_for_update().filter(pk=resolved_user_id).first()
+        if locked is None:
+            if _already_deleted():
+                return
+            raise NotFound("User not found.")
+
+        if locked.status == UserStatus.DEACTIVATED and _already_deleted():
+            return
+
+        if locked.is_superuser:
+            raise Forbidden("Administrator accounts cannot be deleted here.", code="ADMIN_ACCOUNT_PROTECTED")
+        if locked.pk == admin.pk:
+            raise Conflict("You cannot delete your own account.", code="SELF_DELETE_FORBIDDEN")
+
+        creator, brand = _assert_no_open_obligations(locked)
+
+        try:
+            delete_user_completely(user=locked, write_audit=False)
+        except Conflict as exc:
+            if exc.code != "USER_HAS_FINANCIAL_RECORDS":
+                raise
+            anonymise_user(user=locked, admin=admin, reason=reason, write_audit=False)
+
+        detail: dict[str, Any] = {
+            "userId": str(resolved_user_id),
+            "reason": reason,
+            "deletedAt": timezone.now().isoformat(),
+        }
+        if creator is not None:
+            detail["creatorId"] = str(creator.pk)
+        if brand is not None:
+            detail["brandId"] = str(brand.pk)
+        if str(raw_id) != str(resolved_user_id):
+            detail["targetId"] = str(raw_id)
+        if idempotency_key:
+            detail["idempotencyKey"] = idempotency_key
+
+        record_audit(
+            admin=admin,
+            action="account.deleted",
+            entity_type="user",
+            entity_id=str(resolved_user_id),
+            detail=detail,
+        )

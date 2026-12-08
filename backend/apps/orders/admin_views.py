@@ -1,6 +1,8 @@
+import secrets
+import uuid
 from uuid import UUID
 
-from django.db import models, transaction
+from django.db import IntegrityError, models, transaction
 from django.db.models import Q, Sum
 from django.utils import timezone
 from drf_spectacular.utils import OpenApiParameter, extend_schema
@@ -14,7 +16,8 @@ from apps.core.audit import record_audit
 from apps.core.exceptions import Conflict, NotFound
 from apps.identity.models import AdminRole
 from apps.identity.permissions import RequireAdminRoles
-from apps.money.models import CreatorWallet, WalletTransaction, WithdrawalRequest
+from apps.money.models import CreatorWallet, PaymentReceipt, PaymentSession, WalletTransaction, WithdrawalRequest
+from apps.money.serializers import PaymentReceiptOutput
 from apps.notifications.services import notify
 from apps.orders.admin_serializers import (
     AdminDisputeDetailOutput,
@@ -25,13 +28,28 @@ from apps.orders.admin_serializers import (
     AdminEscrowActionResult,
     AdminOrderDetailOutput,
     AdminOrderListOutput,
+    AdminOrderMarkPaidInput,
+    AdminOrderMarkPaidResult,
     AdminOrderPipelineOutput,
+    AdminOrderRefundInput,
+    AdminPaymentClaimRejectInput,
+    AdminPaymentClaimRejectResult,
     AdminReviewActionResult,
     AdminReviewKeepInput,
     AdminReviewOutput,
     AdminReviewReasonInput,
 )
-from apps.orders.models import Dispute, DisputeStatus, IdempotencyRecord, Order, OrderStatus, Review, ReviewStatus
+from apps.orders.models import (
+    Dispute,
+    DisputeStatus,
+    IdempotencyRecord,
+    Order,
+    OrderStatus,
+    PaymentStatus,
+    Review,
+    ReviewStatus,
+)
+from apps.orders.services import system_event
 from apps.orders.state_machine import force_refund_order, force_release_order, restore_order_status
 
 ESCROW_HELD_STATUSES = (
@@ -357,6 +375,7 @@ class AdminOrderForceReleaseView(APIView):
         inp = AdminEscrowActionInput(data=request.data)
         inp.is_valid(raise_exception=True)
         reason = inp.validated_data["reason"]
+        note = inp.validated_data.get("note", "")
         dispute_id = inp.validated_data.get("disputeId")
 
         with transaction.atomic():
@@ -447,6 +466,7 @@ class AdminOrderForceReleaseView(APIView):
                     "reason": reason,
                     "disputeId": str(dispute.id) if dispute else None,
                     "amountPaise": order.creator_payout_paise,
+                    **({"note": note} if note else {}),
                 },
             )
 
@@ -487,24 +507,30 @@ class AdminOrderForceReleaseView(APIView):
 
 @extend_schema(tags=["Admin - Finance"])
 class AdminOrderRefundView(APIView):
-    """Refund order escrow back to brand (super_admin only, idempotent)."""
+    """Refund order escrow back to brand (super_admin only, optional Idempotency-Key)."""
 
     permission_classes = [RequireAdminRoles(AdminRole.SUPER_ADMIN)]
 
-    @extend_schema(request=AdminEscrowActionInput, responses={200: AdminEscrowActionResult})
+    @extend_schema(request=AdminOrderRefundInput, responses={200: AdminEscrowActionResult})
     def post(self, request: Request, id: UUID) -> Response:
         key = request.headers.get("Idempotency-Key") or request.META.get("HTTP_IDEMPOTENCY_KEY")
-        if not key:
-            raise ValidationError("Idempotency-Key header is required.")
+        if key:
+            record = IdempotencyRecord.objects.filter(key=key).first()
+            if record:
+                return Response(record.response_body, status=record.response_code)
 
-        record = IdempotencyRecord.objects.filter(key=key).first()
-        if record:
-            return Response(record.response_body, status=record.response_code)
-
-        inp = AdminEscrowActionInput(data=request.data)
+        raw_data = request.data if isinstance(request.data, dict) else {}
+        inp = AdminOrderRefundInput(data=raw_data)
         inp.is_valid(raise_exception=True)
-        reason = inp.validated_data["reason"]
-        dispute_id = inp.validated_data.get("disputeId")
+        v = inp.validated_data
+        if "utr" in raw_data and not (v.get("utr") or "").strip():
+            raise ValidationError({"utr": ["UTR cannot be blank."]})
+
+        refund_utr = (v.get("utr") or "").strip()
+        note = (v.get("note") or "").strip()
+        fallback_reason = f"Refunded by admin ({refund_utr})" if refund_utr else "Refunded by admin"
+        reason = (v.get("reason") or note or fallback_reason).strip()
+        dispute_id = v.get("disputeId")
 
         with transaction.atomic():
             order = (
@@ -522,13 +548,32 @@ class AdminOrderRefundView(APIView):
                 )
 
             now = timezone.now()
+            refund_amount_paise = v.get("amountPaise") or v.get("amount") or order.brand_total_paise
             force_refund_order(order, request.user)
-            order.save(update_fields=["status", "refunded_at", "forced_by", "version", "updated_at"])
+            order.refund_utr = refund_utr
+            order.refund_amount_paise = refund_amount_paise
+            order.refund_note = note or reason
+            order.save(
+                update_fields=[
+                    "status",
+                    "payment_status",
+                    "cancelled_at",
+                    "refunded_at",
+                    "refund_utr",
+                    "refund_amount_paise",
+                    "refund_note",
+                    "forced_by",
+                    "version",
+                    "updated_at",
+                ]
+            )
 
-            # Cancel unpaid payouts
-            WithdrawalRequest.objects.filter(creator=order.creator, status="pending").update(
+            # Cancel unpaid payouts for this order
+            WithdrawalRequest.objects.filter(creator=order.creator, status="pending").filter(
+                Q(order=order) | Q(payout_details__orderId=str(order.id)) | Q(order__isnull=True)
+            ).update(
                 status="rejected",
-                rejection_reason=f"Order refunded: {reason}",
+                rejection_reason=f"Order refunded: {reason}"[:255],
             )
 
             # Resolve any open dispute on this order
@@ -546,6 +591,7 @@ class AdminOrderRefundView(APIView):
                     "action": "refund",
                     "forcedBy": str(request.user.id),
                     "reason": reason,
+                    **({"utr": refund_utr} if refund_utr else {}),
                 }
                 dispute.save(
                     update_fields=[
@@ -566,7 +612,9 @@ class AdminOrderRefundView(APIView):
                 detail={
                     "reason": reason,
                     "disputeId": str(dispute.id) if dispute else None,
-                    "amountPaise": order.brand_total_paise,
+                    "amountPaise": refund_amount_paise,
+                    **({"utr": refund_utr} if refund_utr else {}),
+                    **({"note": note} if note else {}),
                 },
             )
 
@@ -577,7 +625,11 @@ class AdminOrderRefundView(APIView):
                     type="order_refunded",
                     title="Order Refund Processed",
                     body=f"A refund for order '{order.title}' has been processed.",
-                    data={"orderId": str(order.id)},
+                    data={
+                        "orderId": str(order.id),
+                        "amountPaise": refund_amount_paise,
+                        **({"utr": refund_utr} if refund_utr else {}),
+                    },
                 )
             if order.creator and order.creator.user_id:
                 notify(
@@ -594,15 +646,250 @@ class AdminOrderRefundView(APIView):
                 "disputeResolved": dispute_resolved,
             }
 
-            IdempotencyRecord.objects.create(
-                key=key,
-                user=request.user,
-                action="escrow.refund",
-                response_code=200,
-                response_body=resp_data,
-            )
+            if key:
+                IdempotencyRecord.objects.create(
+                    key=key,
+                    user=request.user,
+                    action="escrow.refund",
+                    response_code=200,
+                    response_body=resp_data,
+                )
 
             return Response(resp_data, status=http_status.HTTP_200_OK)
+
+
+@extend_schema(tags=["Admin - Finance"])
+class AdminOrderMarkPaidView(APIView):
+    """Manually mark an awaiting_payment order as paid/funded (finance or super_admin)."""
+
+    permission_classes = [RequireAdminRoles(AdminRole.FINANCE, AdminRole.SUPER_ADMIN)]
+
+    @extend_schema(request=AdminOrderMarkPaidInput, responses={200: AdminOrderMarkPaidResult})
+    def post(self, request: Request, id: UUID) -> Response:
+        raw_data = request.data if isinstance(request.data, dict) else {}
+        inp = AdminOrderMarkPaidInput(data=raw_data)
+        inp.is_valid(raise_exception=True)
+        v = inp.validated_data
+        if "utr" in raw_data and not (v.get("utr") or "").strip():
+            raise ValidationError({"utr": ["UTR cannot be blank."]})
+        explicit_ref = (v.get("utr") or v.get("paymentReference") or v.get("reference") or "").strip()
+        payment_ref = explicit_ref or f"manual_pay_{uuid.uuid4().hex[:16]}"
+        method = (v.get("method") or "manual").strip() or "manual"
+        reported_amount = v.get("amount")
+        amount_paise_input = v.get("amountPaise")
+        paid_at_input = v.get("paidAt")
+        note = (v.get("note") or v.get("reason") or "").strip()
+
+        with transaction.atomic():
+            order = (
+                Order.objects.select_for_update(of=("self",))
+                .select_related("brand", "creator", "brand__owner", "creator__user")
+                .filter(pk=id)
+                .first()
+            )
+            if order is None:
+                raise NotFound("Order not found.")
+            if order.status != OrderStatus.AWAITING_PAYMENT:
+                raise Conflict(
+                    f"Order in status '{order.status}' cannot be marked paid.",
+                    code="INVALID_STATUS",
+                )
+
+            if explicit_ref:
+                if (
+                    Order.objects.filter(payment_utr=explicit_ref).exclude(pk=order.pk).exists()
+                    or PaymentReceipt.objects.filter(gateway_payment_id=explicit_ref).exclude(order=order).exists()
+                ):
+                    raise Conflict("This UTR has already been used on another order.", code="UTR_ALREADY_USED")
+
+            if amount_paise_input is not None:
+                paid_amount_paise = amount_paise_input
+            elif reported_amount is not None:
+                raw_amt = raw_data.get("amount")
+                if isinstance(raw_amt, str) and "." in raw_amt:
+                    paid_amount_paise = int((reported_amount * 100).to_integral_value())
+                elif int(reported_amount) in {order.subtotal_paise, order.brand_total_paise}:
+                    paid_amount_paise = int(reported_amount)
+                elif int(reported_amount) * 100 in {order.subtotal_paise, order.brand_total_paise}:
+                    paid_amount_paise = int(reported_amount) * 100
+                else:
+                    paid_amount_paise = (
+                        int((reported_amount * 100).to_integral_value())
+                        if reported_amount < 100_000
+                        else int(reported_amount)
+                    )
+            else:
+                paid_amount_paise = order.payment_claimed_amount_paise or order.brand_total_paise
+
+            effective_utr = explicit_ref or order.payment_utr or payment_ref
+            order = system_event(
+                order_id=order.id,
+                event="fund",
+                reason=f"Marked paid by admin ({effective_utr})",
+            )
+
+            now = paid_at_input or timezone.now()
+            update_order_fields = ["payment_status", "payment_claim_rejected_reason", "updated_at"]
+            order.payment_status = PaymentStatus.PAID
+            order.payment_claim_rejected_reason = ""
+            if explicit_ref:
+                order.payment_utr = explicit_ref
+                update_order_fields.append("payment_utr")
+            if paid_at_input is not None:
+                order.funded_at = paid_at_input
+                update_order_fields.append("funded_at")
+            order.save(update_fields=update_order_fields)
+
+            session = PaymentSession.objects.select_for_update().filter(order=order, status="created").first()
+            manual_meta: dict[str, object] = {
+                "markedPaidBy": str(request.user.id),
+                "reference": effective_utr,
+                "utr": effective_utr,
+                "method": method,
+                "paidAt": now.isoformat(),
+                **({"reportedAmount": str(reported_amount)} if reported_amount is not None else {}),
+                **({"note": note} if note else {}),
+            }
+            if session is not None:
+                session.status = "paid"
+                session.metadata = {**(session.metadata or {}), **manual_meta}
+                session.save(update_fields=["status", "metadata", "updated_at"])
+            else:
+                session = PaymentSession.objects.create(
+                    brand=order.brand,
+                    order=order,
+                    gateway="manual",
+                    gateway_order_id=f"manual_ord_{uuid.uuid4().hex[:16]}",
+                    amount_paise=paid_amount_paise,
+                    currency="INR",
+                    status="paid",
+                    metadata={"orderIds": [str(order.id)], **manual_meta},
+                )
+
+            receipt_number = f"REC-{now.strftime('%Y%m%d')}-{secrets.token_hex(4).upper()}"
+            try:
+                receipt = PaymentReceipt.objects.create(
+                    payment_session=session,
+                    order=order,
+                    brand=order.brand,
+                    gateway_payment_id=effective_utr,
+                    gateway_signature="",
+                    amount_paise=paid_amount_paise,
+                    currency="INR",
+                    status="succeeded",
+                    receipt_number=receipt_number,
+                )
+            except IntegrityError:
+                raise Conflict("Payment reference already recorded.", code="DUPLICATE_PAYMENT_REFERENCE") from None
+
+            audit = record_audit(
+                admin=request.user,
+                action="order.mark_paid",
+                target=order,
+                detail={
+                    "reference": effective_utr,
+                    "utr": effective_utr,
+                    "method": method,
+                    "receiptNumber": receipt.receipt_number,
+                    "amountPaise": paid_amount_paise,
+                    "paidAt": now.isoformat(),
+                    **({"reportedAmount": str(reported_amount)} if reported_amount is not None else {}),
+                    **({"note": note} if note else {}),
+                },
+            )
+
+            order = (
+                Order.objects.select_related("brand", "creator", "brand__owner", "creator__user")
+                .get(pk=order.pk)
+            )
+            return Response(
+                {
+                    "order": AdminOrderListOutput(order).data,
+                    "receipt": PaymentReceiptOutput(receipt).data,
+                    "audit": audit,
+                },
+                status=http_status.HTTP_200_OK,
+            )
+
+
+@extend_schema(tags=["Admin - Finance"])
+class AdminOrderRejectPaymentClaimView(APIView):
+    """Reject a pending brand payment claim so the brand can check and resend."""
+
+    permission_classes = [RequireAdminRoles(AdminRole.FINANCE, AdminRole.SUPER_ADMIN)]
+
+    @extend_schema(request=AdminPaymentClaimRejectInput, responses={200: AdminPaymentClaimRejectResult})
+    def post(self, request: Request, id: UUID) -> Response:
+        inp = AdminPaymentClaimRejectInput(data=request.data or {})
+        inp.is_valid(raise_exception=True)
+        reason = inp.validated_data["reason"]
+
+        with transaction.atomic():
+            order = (
+                Order.objects.select_for_update(of=("self",))
+                .select_related("brand", "creator", "brand__owner", "creator__user")
+                .filter(pk=id)
+                .first()
+            )
+            if order is None:
+                raise NotFound("Order not found.")
+            if order.status != OrderStatus.AWAITING_PAYMENT:
+                raise Conflict(
+                    f"Order in status '{order.status}' cannot reject a payment claim.",
+                    code="INVALID_STATUS",
+                )
+            if order.payment_status != PaymentStatus.SUBMITTED:
+                raise Conflict("No pending payment claim to reject.", code="NO_PENDING_CLAIM")
+
+            rejected_utr = order.payment_utr
+            rejected_amount = order.payment_claimed_amount_paise
+            order.payment_status = PaymentStatus.UNPAID
+            order.payment_utr = ""
+            order.payment_claimed_amount_paise = None
+            order.payment_claimed_at = None
+            order.payment_claim_rejected_reason = reason
+            order.save(
+                update_fields=[
+                    "payment_status",
+                    "payment_utr",
+                    "payment_claimed_amount_paise",
+                    "payment_claimed_at",
+                    "payment_claim_rejected_reason",
+                    "updated_at",
+                ]
+            )
+
+            audit = record_audit(
+                admin=request.user,
+                action="order.payment_claim_rejected",
+                target=order,
+                detail={
+                    "reason": reason,
+                    **({"utr": rejected_utr} if rejected_utr else {}),
+                    **({"amountPaise": rejected_amount} if rejected_amount is not None else {}),
+                },
+            )
+
+            if order.brand and order.brand.owner_id:
+                notify(
+                    user_id=order.brand.owner_id,
+                    type="payment_claim_rejected",
+                    title="Payment claim could not be verified — please check and resend",
+                    body=f"Payment claim for '{order.title}' was rejected: {reason}. Please check your UTR and resend.",
+                    data={
+                        "orderId": str(order.id),
+                        "reason": reason,
+                        **({"utr": rejected_utr} if rejected_utr else {}),
+                    },
+                )
+
+            return Response(
+                {
+                    "order": AdminOrderListOutput(order).data,
+                    "audit": audit,
+                },
+                status=http_status.HTTP_200_OK,
+            )
 
 
 # --- Dispute Administration --------------------------------------------------------
@@ -688,6 +975,7 @@ class AdminDisputeResolveView(APIView):
         inp = AdminDisputeResolveInput(data=request.data)
         inp.is_valid(raise_exception=True)
         reason = inp.validated_data["reason"]
+        note = inp.validated_data.get("note", "")
 
         with transaction.atomic():
             dispute = (
@@ -724,16 +1012,20 @@ class AdminDisputeResolveView(APIView):
                 "resolvedBy": str(request.user.id),
                 "reason": reason,
                 "restoredStatus": target_status,
+                **({"note": note} if note else {}),
             }
             dispute.save(
                 update_fields=["status", "resolution", "resolved_by", "resolved_at", "decision_metadata", "updated_at"]
             )
 
+            audit_detail = {"reason": reason, "orderId": str(order.id), "restoredStatus": target_status}
+            if note:
+                audit_detail["note"] = note
             audit = record_audit(
                 admin=request.user,
                 action="dispute.resolve",
                 target=dispute,
-                detail={"reason": reason, "orderId": str(order.id), "restoredStatus": target_status},
+                detail=audit_detail,
             )
 
             # Notify both parties

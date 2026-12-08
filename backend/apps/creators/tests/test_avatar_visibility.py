@@ -1,4 +1,5 @@
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 from rest_framework.test import APIClient
@@ -8,6 +9,13 @@ from apps.identity.models import Role, User
 from apps.uploads.tests.test_uploads import png_with_gps_exif, staging_key
 
 pytestmark = pytest.mark.django_db
+
+
+def _assert_signed_match(actual: str | None, expected: str) -> None:
+    assert actual and "/v1/media/signed/?" in actual
+    q1 = parse_qs(urlparse(actual).query)
+    q2 = parse_qs(urlparse(expected).query)
+    assert q1["u"] == q2["u"] and q1["sig"] and q1["exp"]
 
 
 def _upload_avatar(client: APIClient, fake_storage: Any) -> str:
@@ -35,19 +43,19 @@ def test_owner_avatar_upload_and_visibility(
     me_resp = creator.get("/v1/creators/me/")
     assert me_resp.status_code == 200
     data = me_resp.json()["data"]
-    assert data["avatarUrl"] == avatar_url
-    assert data["avatar_url"] == avatar_url
-    assert data["avatar"] == avatar_url
-    assert data["image"] == avatar_url
+    _assert_signed_match(data["avatarUrl"], avatar_url)
+    assert data["avatar_url"] == data["avatarUrl"]
+    assert data["avatar"] == data["avatarUrl"]
+    assert data["image"] == data["avatarUrl"]
 
     # Check /v1/auth/me/
     auth_resp = creator.get("/v1/auth/me/")
     assert auth_resp.status_code == 200
     auth_data = auth_resp.json()["data"]
-    assert auth_data["avatarUrl"] == avatar_url
-    assert auth_data["avatar_url"] == avatar_url
-    assert auth_data["avatar"] == avatar_url
-    assert auth_data["image"] == avatar_url
+    _assert_signed_match(auth_data["avatarUrl"], avatar_url)
+    assert auth_data["avatar_url"] == auth_data["avatarUrl"]
+    assert auth_data["avatar"] == auth_data["avatarUrl"]
+    assert auth_data["image"] == auth_data["avatarUrl"]
 
 
 def test_approved_creator_search_and_detail_visibility(
@@ -66,24 +74,24 @@ def test_approved_creator_search_and_detail_visibility(
     matching = [c for c in results if c["id"] == creator_id]
     assert len(matching) == 1
     found = matching[0]
-    assert found["avatarUrl"] == avatar_url
-    assert found["avatar_url"] == avatar_url
-    assert found["avatar"] == avatar_url
-    assert found["image"] == avatar_url
+    _assert_signed_match(found["avatarUrl"], avatar_url)
+    assert found["avatar_url"] == found["avatarUrl"]
+    assert found["avatar"] == found["avatarUrl"]
+    assert found["image"] == found["avatarUrl"]
 
     # 2. Anonymous detail
     detail_resp = anon.get(f"/v1/creators/{creator_id}/")
     assert detail_resp.status_code == 200
     detail_data = detail_resp.json()["data"]
-    assert detail_data["avatarUrl"] == avatar_url
-    assert detail_data["avatar_url"] == avatar_url
-    assert detail_data["avatar"] == avatar_url
-    assert detail_data["image"] == avatar_url
+    _assert_signed_match(detail_data["avatarUrl"], avatar_url)
+    assert detail_data["avatar_url"] == detail_data["avatarUrl"]
+    assert detail_data["avatar"] == detail_data["avatarUrl"]
+    assert detail_data["image"] == detail_data["avatarUrl"]
 
     # 3. Brand detail
     brand_detail = brand.get(f"/v1/creators/{creator_id}/")
     assert brand_detail.status_code == 200
-    assert brand_detail.json()["data"]["avatarUrl"] == avatar_url
+    _assert_signed_match(brand_detail.json()["data"]["avatarUrl"], avatar_url)
 
 
 def test_pending_creator_visibility_rules(
@@ -114,10 +122,10 @@ def test_pending_creator_visibility_rules(
     self_resp = pending_creator.get(f"/v1/creators/{creator_id}/")
     assert self_resp.status_code == 200
     self_data = self_resp.json()["data"]
-    assert self_data["avatarUrl"] == avatar_url
-    assert self_data["avatar_url"] == avatar_url
-    assert self_data["avatar"] == avatar_url
-    assert self_data["image"] == avatar_url
+    _assert_signed_match(self_data["avatarUrl"], avatar_url)
+    assert self_data["avatar_url"] == self_data["avatarUrl"]
+    assert self_data["avatar"] == self_data["avatarUrl"]
+    assert self_data["image"] == self_data["avatarUrl"]
 
     # 5. 200 for admin
     admin_user = User.objects.create_user(
@@ -131,7 +139,7 @@ def test_pending_creator_visibility_rules(
     admin_client.credentials(HTTP_AUTHORIZATION=f"Bearer {issue_admin_tokens(admin_user).access}")
     admin_resp = admin_client.get(f"/v1/creators/{creator_id}/")
     assert admin_resp.status_code == 200
-    assert admin_resp.json()["data"]["avatarUrl"] == avatar_url
+    _assert_signed_match(admin_resp.json()["data"]["avatarUrl"], avatar_url)
 
 
 def test_brand_sees_creator_who_applied_to_campaign(
@@ -164,19 +172,19 @@ def test_brand_sees_creator_who_applied_to_campaign(
     assert len(bids_data) == 1
     bid_creator = bids_data[0]["creator"]
     assert bid_creator["id"] == creator_id
-    assert bid_creator["avatarUrl"] == avatar_url
-    assert bid_creator["avatar_url"] == avatar_url
-    assert bid_creator["avatar"] == avatar_url
-    assert bid_creator["image"] == avatar_url
+    _assert_signed_match(bid_creator["avatarUrl"], avatar_url)
+    assert bid_creator["avatar_url"] == bid_creator["avatarUrl"]
+    assert bid_creator["avatar"] == bid_creator["avatarUrl"]
+    assert bid_creator["image"] == bid_creator["avatarUrl"]
 
     # Brand views applicant's public profile page directly
     applicant_detail = brand.get(f"/v1/creators/{creator_id}/")
     assert applicant_detail.status_code == 200
     detail_data = applicant_detail.json()["data"]
-    assert detail_data["avatarUrl"] == avatar_url
-    assert detail_data["avatar_url"] == avatar_url
-    assert detail_data["avatar"] == avatar_url
-    assert detail_data["image"] == avatar_url
+    _assert_signed_match(detail_data["avatarUrl"], avatar_url)
+    assert detail_data["avatar_url"] == detail_data["avatarUrl"]
+    assert detail_data["avatar"] == detail_data["avatarUrl"]
+    assert detail_data["image"] == detail_data["avatarUrl"]
 
 
 def test_brand_sees_pending_creator_with_conversation(
@@ -202,31 +210,37 @@ def test_brand_sees_pending_creator_with_conversation(
     resp = brand.get(f"/v1/creators/{creator_id}/")
     assert resp.status_code == 200
     data = resp.json()["data"]
-    assert data["avatarUrl"] == avatar_url
-    assert data["avatar_url"] == avatar_url
-    assert data["avatar"] == avatar_url
-    assert data["image"] == avatar_url
+    _assert_signed_match(data["avatarUrl"], avatar_url)
+    assert data["avatar_url"] == data["avatarUrl"]
+    assert data["avatar"] == data["avatarUrl"]
+    assert data["image"] == data["avatarUrl"]
 
 
-def test_party_helpers_include_all_avatar_aliases(creator: APIClient, brand: APIClient) -> None:
+def test_party_helpers_include_all_avatar_aliases(creator: APIClient, brand: APIClient, anon: APIClient) -> None:
     c = creator.user.creator
     c.avatar_url = "https://cdn.example.com/creator-pic.webp"
     c.save()
 
     cp = creator_public(c)
-    assert cp["avatarUrl"] == "https://cdn.example.com/creator-pic.webp"
-    assert cp["avatar_url"] == "https://cdn.example.com/creator-pic.webp"
-    assert cp["avatar"] == "https://cdn.example.com/creator-pic.webp"
-    assert cp["image"] == "https://cdn.example.com/creator-pic.webp"
+    assert cp["avatarUrl"] and "/v1/media/signed/?" in cp["avatarUrl"]
+    assert "exp=" in cp["avatarUrl"] and "sig=" in cp["avatarUrl"]
+    assert cp["avatar_url"] == cp["avatarUrl"]
+    assert cp["avatar"] == cp["avatarUrl"]
+    assert cp["image"] == cp["avatarUrl"]
+    c_redirect = anon.get(cp["avatarUrl"])
+    assert c_redirect.status_code == 302 and c_redirect["Location"] == "https://cdn.example.com/creator-pic.webp"
 
     b = brand.user.brand
     b.logo_url = "https://cdn.example.com/brand-logo.webp"
     b.save()
 
     bp = brand_public(b)
-    assert bp["logoUrl"] == "https://cdn.example.com/brand-logo.webp"
-    assert bp["logo_url"] == "https://cdn.example.com/brand-logo.webp"
-    assert bp["avatarUrl"] == "https://cdn.example.com/brand-logo.webp"
-    assert bp["avatar_url"] == "https://cdn.example.com/brand-logo.webp"
-    assert bp["avatar"] == "https://cdn.example.com/brand-logo.webp"
-    assert bp["image"] == "https://cdn.example.com/brand-logo.webp"
+    assert bp["logoUrl"] and "/v1/media/signed/?" in bp["logoUrl"]
+    assert "exp=" in bp["logoUrl"] and "sig=" in bp["logoUrl"]
+    assert bp["logo_url"] == bp["logoUrl"]
+    assert bp["avatarUrl"] == bp["logoUrl"]
+    assert bp["avatar_url"] == bp["logoUrl"]
+    assert bp["avatar"] == bp["logoUrl"]
+    assert bp["image"] == bp["logoUrl"]
+    b_redirect = anon.get(bp["logoUrl"])
+    assert b_redirect.status_code == 302 and b_redirect["Location"] == "https://cdn.example.com/brand-logo.webp"

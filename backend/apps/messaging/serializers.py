@@ -58,29 +58,33 @@ class ConversationOutput(serializers.ModelSerializer):
         return self.context["request"].user
 
     def get_withParty(self, obj: Conversation) -> dict[str, Any]:  # noqa: N802
+        from apps.core.media import sign_media_url
+
         if self._me().role == Role.BRAND:
             c = obj.creator
+            avatar_url = sign_media_url(c.avatar_url)
             return {
                 "type": "creator",
                 "id": str(c.id),
                 "name": c.display_name,
-                "image": c.avatar_url or None,
-                "avatarUrl": c.avatar_url or None,
-                "avatar_url": c.avatar_url or None,
-                "avatar": c.avatar_url or None,
+                "image": avatar_url,
+                "avatarUrl": avatar_url,
+                "avatar_url": avatar_url,
+                "avatar": avatar_url,
                 "profile": creator_public(c),
             }
         b = obj.brand
+        logo_url = sign_media_url(b.logo_url)
         return {
             "type": "brand",
             "id": str(b.id),
             "name": b.name,
-            "image": b.logo_url or None,
-            "avatarUrl": b.logo_url or None,
-            "avatar_url": b.logo_url or None,
-            "avatar": b.logo_url or None,
-            "logoUrl": b.logo_url or None,
-            "logo_url": b.logo_url or None,
+            "image": logo_url,
+            "avatarUrl": logo_url,
+            "avatar_url": logo_url,
+            "avatar": logo_url,
+            "logoUrl": logo_url,
+            "logo_url": logo_url,
             "profile": brand_public(b),
         }
 

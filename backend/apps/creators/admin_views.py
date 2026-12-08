@@ -55,14 +55,21 @@ class AdminCreatorListView(APIView):
     def get(self, request: Request) -> Response:
         base_qs = Creator.objects.select_related("user", "user__kyc")
 
-        # Total counts
-        total_creators = base_qs.count()
-        suspended_creators = base_qs.filter(user__status=UserStatus.SUSPENDED).count()
-
-        qs = base_qs
+        # Total counts (exclude deleted/deactivated accounts)
+        active_qs = base_qs.exclude(user__status=UserStatus.DEACTIVATED)
+        total_creators = active_qs.count()
+        suspended_creators = active_qs.filter(user__status=UserStatus.SUSPENDED).count()
 
         # Search query
         q = request.query_params.get("q")
+
+        # Status
+        status_param = request.query_params.get("status")
+        if status_param and status_param in UserStatus.values:
+            qs = base_qs.filter(user__status=status_param)
+        else:
+            qs = active_qs
+
         if q:
             qs = qs.filter(
                 Q(display_name__icontains=q)
@@ -70,11 +77,6 @@ class AdminCreatorListView(APIView):
                 | Q(user__email__icontains=q)
                 | Q(user__phone__icontains=q)
             )
-
-        # Status
-        status_param = request.query_params.get("status")
-        if status_param and status_param in UserStatus.values:
-            qs = qs.filter(user__status=status_param)
 
         # KYC
         kyc_param = request.query_params.get("kyc")
@@ -146,7 +148,12 @@ class AdminCreatorDetailView(APIView):
 
     @extend_schema(responses={200: AdminCreatorDetailOutput})
     def get(self, request: Request, id: UUID) -> Response:
-        creator = Creator.objects.select_related("user", "user__kyc").filter(pk=id).first()
+        creator = (
+            Creator.objects.select_related("user", "user__kyc")
+            .prefetch_related("packages", "media__upload")
+            .filter(pk=id)
+            .first()
+        )
         if creator is None:
             raise NotFound("Creator not found.")
         return Response(AdminCreatorDetailOutput(creator).data)
@@ -172,6 +179,7 @@ class AdminCreatorCurateView(APIView):
             creator = (
                 Creator.objects.select_for_update(of=("self",))
                 .select_related("user", "user__kyc")
+                .prefetch_related("media__upload")
                 .filter(pk=id)
                 .first()
             )

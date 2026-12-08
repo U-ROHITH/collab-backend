@@ -6,13 +6,21 @@ from rest_framework import serializers
 
 from apps.brands.models import Brand
 from apps.campaigns.models import Campaign, ModerationStatus
+from apps.core.serializers import serialize_admin_user_summary
+from apps.identity.models import UserStatus
 
 
 class AdminBrandListOutput(serializers.ModelSerializer):
+    userId = serializers.UUIDField(source="owner_id", read_only=True)  # noqa: N815
+    email = serializers.SerializerMethodField()
+    phone = serializers.SerializerMethodField()
     legalName = serializers.CharField(source="legal_name", allow_blank=True)  # noqa: N815
-    logoUrl = serializers.CharField(source="logo_url", allow_null=True)  # noqa: N815
+    logoUrl = serializers.SerializerMethodField()  # noqa: N815
     regVerified = serializers.BooleanField(source="reg_verified")  # noqa: N815
+    kycStatus = serializers.SerializerMethodField()  # noqa: N815
+    status = serializers.SerializerMethodField()
     userStatus = serializers.SerializerMethodField()  # noqa: N815
+    suspension = serializers.SerializerMethodField()
     campaignsCount = serializers.SerializerMethodField()  # noqa: N815
     postingSpike = serializers.SerializerMethodField()  # noqa: N815
     reportsCount = serializers.SerializerMethodField()  # noqa: N815
@@ -22,6 +30,9 @@ class AdminBrandListOutput(serializers.ModelSerializer):
         model = Brand
         fields = (
             "id",
+            "userId",
+            "email",
+            "phone",
             "name",
             "legalName",
             "logoUrl",
@@ -29,15 +40,56 @@ class AdminBrandListOutput(serializers.ModelSerializer):
             "industry",
             "gstin",
             "regVerified",
+            "kycStatus",
+            "status",
             "userStatus",
+            "suspension",
             "campaignsCount",
             "postingSpike",
             "reportsCount",
             "createdAt",
         )
 
+    def get_logoUrl(self, obj: Brand) -> str | None:  # noqa: N802
+        from apps.core.media import sign_media_url
+
+        return sign_media_url(obj.logo_url)
+
+    def get_email(self, obj: Brand) -> str | None:
+        return obj.email or (obj.owner.email if obj.owner else None)
+
+    def get_phone(self, obj: Brand) -> str | None:
+        return obj.phone or (obj.owner.phone if obj.owner else None)
+
+    def get_kycStatus(self, obj: Brand) -> str:  # noqa: N802
+        from apps.kyc.services import status_of
+
+        return status_of(obj.owner)
+
+    def get_status(self, obj: Brand) -> str:
+        return obj.owner.status if obj.owner else "active"
+
     def get_userStatus(self, obj: Brand) -> str:  # noqa: N802
         return obj.owner.status if obj.owner else "active"
+
+    def get_suspension(self, obj: Brand) -> dict[str, Any] | None:
+        if not obj.owner or obj.owner.status != UserStatus.SUSPENDED:
+            return None
+        from apps.identity.models import AuditLog
+
+        audit = (
+            AuditLog.objects.filter(entity_id=str(obj.owner_id), action="account.suspend")
+            .select_related("actor")
+            .order_by("-created_at")
+            .first()
+        )
+        if not audit:
+            return {"at": None, "by": "system", "reason": "Account suspended"}
+        return {
+            "at": audit.created_at.isoformat() if audit.created_at else None,
+            "by": audit.actor.email or audit.actor.phone if audit.actor else "system",
+            "reason": audit.metadata.get("reason", "") if isinstance(audit.metadata, dict) else "",
+        }
 
     def get_campaignsCount(self, obj: Brand) -> int:  # noqa: N802
         count = getattr(obj, "campaign_count", None)
@@ -70,10 +122,25 @@ class AdminBrandListOutput(serializers.ModelSerializer):
 
 
 class AdminBrandDetailOutput(AdminBrandListOutput):
+    about = serializers.CharField(allow_blank=True)
+    location = serializers.CharField(allow_blank=True)
+    stateCode = serializers.CharField(source="state_code", allow_blank=True)  # noqa: N815
+    contactName = serializers.CharField(source="contact_name", allow_blank=True)  # noqa: N815
+    contactRole = serializers.CharField(source="contact_role", allow_blank=True)  # noqa: N815
+    instagram = serializers.CharField(allow_blank=True)
+    linkedin = serializers.CharField(allow_blank=True)
+    twitter = serializers.SerializerMethodField()
+    youtube = serializers.SerializerMethodField()
+    facebook = serializers.SerializerMethodField()
+    socials = serializers.SerializerMethodField()
+    socialLinks = serializers.SerializerMethodField()  # noqa: N815
     companyPan = serializers.CharField(source="company_pan", allow_blank=True)  # noqa: N815
+    gstinStatus = serializers.CharField(source="gstin_status")  # noqa: N815
     signatoryName = serializers.CharField(source="signatory_name", allow_blank=True)  # noqa: N815
     signatoryDesignation = serializers.CharField(source="signatory_designation", allow_blank=True)  # noqa: N815
     billingAddress = serializers.JSONField(source="billing_address")  # noqa: N815
+    billingEmail = serializers.SerializerMethodField()  # noqa: N815
+    user = serializers.SerializerMethodField()
     metrics = serializers.SerializerMethodField()
     recentOrders = serializers.SerializerMethodField()  # noqa: N815
     reports = serializers.SerializerMethodField()
@@ -81,16 +148,62 @@ class AdminBrandDetailOutput(AdminBrandListOutput):
 
     class Meta(AdminBrandListOutput.Meta):
         fields = AdminBrandListOutput.Meta.fields + (
+            "about",
+            "location",
+            "stateCode",
+            "contactName",
+            "contactRole",
+            "instagram",
+            "linkedin",
+            "twitter",
+            "youtube",
+            "facebook",
+            "socials",
+            "socialLinks",
             "companyPan",
+            "gstinStatus",
             "cin",
             "signatoryName",
             "signatoryDesignation",
             "billingAddress",
+            "billingEmail",
+            "user",
             "metrics",
             "recentOrders",
             "reports",
             "adminHistory",
         )
+
+    def _extra_socials(self, obj: Brand) -> dict[str, Any]:
+        return obj.social_links if isinstance(obj.social_links, dict) else {}
+
+    def get_twitter(self, obj: Brand) -> str:
+        return str(self._extra_socials(obj).get("twitter") or "")
+
+    def get_youtube(self, obj: Brand) -> str:
+        return str(self._extra_socials(obj).get("youtube") or "")
+
+    def get_facebook(self, obj: Brand) -> str:
+        return str(self._extra_socials(obj).get("facebook") or "")
+
+    def get_socials(self, obj: Brand) -> dict[str, Any]:
+        combined = {k: v for k, v in self._extra_socials(obj).items() if v}
+        if obj.instagram:
+            combined["instagram"] = obj.instagram
+        if obj.linkedin:
+            combined["linkedin"] = obj.linkedin
+        return combined
+
+    def get_socialLinks(self, obj: Brand) -> dict[str, Any]:  # noqa: N802
+        return self.get_socials(obj)
+
+    def get_billingEmail(self, obj: Brand) -> str:  # noqa: N802
+        if isinstance(obj.billing_address, dict):
+            return obj.billing_address.get("email") or obj.email or getattr(obj.owner, "email", "") or ""
+        return obj.email or getattr(obj.owner, "email", "") or ""
+
+    def get_user(self, obj: Brand) -> dict[str, Any] | None:
+        return serialize_admin_user_summary(obj.owner)
 
     def get_metrics(self, obj: Brand) -> dict[str, Any]:
         from apps.orders.models import Order, OrderStatus

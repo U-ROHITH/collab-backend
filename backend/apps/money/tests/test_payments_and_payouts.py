@@ -84,6 +84,7 @@ _WEBHOOK_SECRET = "unit-test-webhook-secret"
 
 @pytest.fixture(autouse=True)
 def _razorpay_secrets(settings: Any) -> None:
+    settings.RAZORPAY_ENABLED = True
     settings.RAZORPAY_KEY_SECRET = _KEY_SECRET
     settings.RAZORPAY_WEBHOOK_SECRET = _WEBHOOK_SECRET
 

@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Callable
 from typing import Any
 from uuid import UUID
@@ -5,6 +6,7 @@ from uuid import UUID
 from django.db import transaction
 from django.utils import timezone
 from drf_spectacular.utils import OpenApiParameter, extend_schema
+from rest_framework import serializers
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -14,6 +16,8 @@ from apps.core.exceptions import Conflict, NotFound
 from apps.identity.models import AdminRole
 from apps.identity.permissions import RequireAdminRoles
 from apps.kyc.admin_serializers import (
+    BRAND_REQUEST_INFO_KEYS,
+    CREATOR_REQUEST_INFO_KEYS,
     AdminVerificationActionResult,
     AdminVerificationDetailOutput,
     AdminVerificationListOutput,
@@ -27,8 +31,10 @@ from apps.kyc.models import (
     VerificationRequest,
     VerificationStatus,
 )
-from apps.kyc.services import approval_side_effects
+from apps.kyc.services import approval_side_effects, send_verification_outbound
 from apps.notifications.services import notify
+
+logger = logging.getLogger(__name__)
 
 
 @extend_schema(tags=["Admin - Verifications"])
@@ -110,7 +116,9 @@ class AdminVerificationDetailView(APIView):
     @extend_schema(responses={200: AdminVerificationDetailOutput})
     def get(self, request: Request, verification_id: UUID) -> Response:
         vr = (
-            VerificationRequest.objects.select_related("user", "kyc_profile", "decided_by")
+            VerificationRequest.objects.select_related(
+                "user", "user__creator", "user__brand", "kyc_profile", "kyc_profile__id_document", "decided_by"
+            )
             .filter(pk=verification_id)
             .first()
         )
@@ -167,7 +175,11 @@ def _decide(
             target=f"verification:{vr.id}",
             detail={"user_id": str(vr.user_id), **audit_detail},
         )
-    notify(user_id=vr.user_id, data={"verificationId": str(vr.id), **notification.pop("data", {})}, **notification)
+    title = notification.get("title", "KYC Verification Update")
+    body = notification.get("body", "")
+    notif_data = {"verificationId": str(vr.id), **notification.pop("data", {})}
+    notify(user_id=vr.user_id, data=notif_data, **notification)
+    send_verification_outbound(vr.user, title, body)
     return Response({"verification": AdminVerificationDetailOutput(vr).data, "audit": audit})
 
 
@@ -193,7 +205,12 @@ class AdminVerificationApproveView(APIView):
             request,
             verification_id,
             vr_status=VerificationStatus.APPROVED,
-            kyc_changes={"status": KycStatus.VERIFIED, "rejection_reason": ""},
+            kyc_changes={
+                "status": KycStatus.VERIFIED,
+                "rejection_reason": "",
+                "review_message": "",
+                "requested_items": [],
+            },
             before_save=_no_blocking_checks,
             after_save=_on_approved,
             audit_action="verification.approve",
@@ -242,7 +259,7 @@ class AdminVerificationRejectView(APIView):
 
 @extend_schema(tags=["Admin - Verifications"])
 class AdminVerificationRequestInfoView(APIView):
-    """Ask the applicant for more items; their KYC becomes action_needed."""
+    """Ask the applicant for more items; marks KYC rejected with reason and reopens requested steps."""
 
     permission_classes = [RequireAdminRoles(AdminRole.TRUST_SAFETY)]
 
@@ -251,18 +268,39 @@ class AdminVerificationRequestInfoView(APIView):
         data = AdminVerificationRequestInfoInput(data=request.data)
         data.is_valid(raise_exception=True)
         items, message = data.validated_data["items"], data.validated_data["message"]
+
+        def _validate_items_for_kind(vr: VerificationRequest) -> None:
+            allowed = CREATOR_REQUEST_INFO_KEYS if vr.kind == VerificationKind.CREATOR else BRAND_REQUEST_INFO_KEYS
+            invalid = [item for item in items if item not in allowed]
+            if invalid:
+                raise serializers.ValidationError(
+                    {"items": [f"Invalid step key(s) for {vr.kind}: {', '.join(invalid)}."]}
+                )
+
+        kyc_changes: dict[str, Any] = {
+            "status": KycStatus.REJECTED,
+            "rejection_reason": message[:300],
+            "requested_items": items,
+            "review_message": message,
+        }
+        if "pan" in items:
+            kyc_changes["pan_verified"] = False
+        if "bank" in items:
+            kyc_changes["bank_verified"] = False
+
         return _decide(
             request,
             verification_id,
             vr_status=VerificationStatus.INFO_REQUESTED,
+            before_save=_validate_items_for_kind,
             vr_changes={"requested_items": items, "decision_reason": message, "decision_note": message},
-            kyc_changes={"status": KycStatus.ACTION_NEEDED, "requested_items": items, "review_message": message},
+            kyc_changes=kyc_changes,
             audit_action="verification.request_info",
             audit_detail={"items": items, "message": message},
             notification={
-                "type": "kyc_info_requested",
+                "type": "kyc_rejected",
                 "title": "Additional KYC Information Requested",
                 "body": message,
-                "data": {"items": items, "message": message},
+                "data": {"reason": message, "items": items, "message": message},
             },
         )

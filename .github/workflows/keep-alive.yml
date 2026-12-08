@@ -1,0 +1,29 @@
+name: Render Backend Keep-Alive
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: render-backend-keep-alive
+  cancel-in-progress: true
+
+jobs:
+  ping-healthz:
+    name: Ping Render /healthz
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Wake Render backend (/healthz only)
+        run: |
+          status_code="$(
+            curl -sS -o /dev/null -w "%{http_code}" \
+              --connect-timeout 5 \
+              --max-time 10 \
+              "https://collab-api-ewju.onrender.com/healthz" || echo "timeout_or_error"
+          )"
+          echo "GET https://collab-api-ewju.onrender.com/healthz -> ${status_code}"
+          exit 0

@@ -12,6 +12,9 @@ from apps.campaigns.models import Bid, BidStatus, Campaign, CampaignStatus, Mode
 from apps.core.exceptions import Conflict, DomainError, NotFound
 from apps.creators.models import Creator
 from apps.identity.models import Role, User, UserStatus
+from apps.kyc.models import KycStatus
+from apps.kyc.services import is_kyc_enforced
+from apps.kyc.services import status_of as kyc_status_of
 from apps.notifications.services import notify
 
 _CAMPAIGN_FIELDS = {
@@ -40,14 +43,25 @@ def public_open_campaigns() -> QuerySet[Campaign]:
         status=CampaignStatus.OPEN,
         moderation_status=ModerationStatus.LIVE,
         closes_at__gt=timezone.now(),
+        brand__owner__status=UserStatus.ACTIVE,
+    )
+
+
+def _creator_blocked_by_kyc(user: User | None) -> bool:
+    return (
+        getattr(user, "role", None) == Role.CREATOR
+        and is_kyc_enforced(user)
+        and kyc_status_of(user) != KycStatus.VERIFIED
     )
 
 
 def sees_full_campaigns(user: User | None) -> bool:
-    """Brands (own campaigns) and approved creators get full details; everyone else gets the guest view."""
+    """Brands and approved, KYC-verified creators get full details; everyone else gets the guest view."""
     role = getattr(user, "role", None)
     if role == Role.BRAND:
         return True
+    if _creator_blocked_by_kyc(user):
+        return False
     creator = getattr(user, "creator", None) if role == Role.CREATOR else None
     return bool(creator and creator.is_approved)
 
@@ -61,7 +75,9 @@ def campaigns_visible_to(user: User | None) -> QuerySet[Campaign]:
 
 
 def campaigns_listed_for(user: User | None) -> QuerySet[Campaign]:
-    """GET /campaigns/: guests, unapproved creators and users mid-signup get the public open list."""
+    """GET /campaigns/: unverified creators see none when creator KYC is enforced; guests get public open list."""
+    if _creator_blocked_by_kyc(user):
+        return Campaign.objects.none()
     if getattr(user, "role", None) == Role.BRAND or sees_full_campaigns(user):
         return campaigns_visible_to(user)
     return public_open_campaigns()
@@ -99,14 +115,16 @@ def bids_of(user: User) -> QuerySet[Bid]:
     )
     return (
         Bid.objects.filter(creator__user=user)
-        .select_related("campaign", "creator")
+        .select_related("campaign__brand__owner", "creator")
         .annotate(campaign_bid_count=Coalesce(Subquery(counts), 0))
     )
 
 
 def _check_budget(min_p: int, max_p: int) -> None:
     if min_p > max_p:
-        raise DomainError("Minimum budget can't exceed maximum budget.", code="INVALID_BUDGET")
+        from rest_framework.exceptions import ValidationError
+
+        raise ValidationError({"budgetMin": ["Minimum budget cannot exceed maximum budget."]})
 
 
 def create_campaign(*, brand: Brand, data: dict[str, Any]) -> Campaign:
@@ -235,11 +253,42 @@ def _open_campaign_for_bidding(campaign_id: UUID) -> Campaign:
     return campaign
 
 
+def _check_bid_price(campaign: Campaign, price_paise: int | None) -> None:
+    if price_paise is None:
+        return
+    from rest_framework.exceptions import ValidationError
+
+    if price_paise < 100_000:
+        raise ValidationError({"price": ["Bid price must be at least ₹1,000."]})
+    max_paise = campaign.budget_max_paise if campaign.budget_max_paise is not None else 100_000_000
+    if price_paise > max_paise:
+        raise ValidationError({"price": ["Bid price cannot exceed the campaign's maximum budget."]})
+
+
 def create_bid(*, creator: Creator, campaign_id: UUID, data: dict[str, Any]) -> Bid:
     campaign = _open_campaign_for_bidding(campaign_id)
+    fields = {_BID_FIELDS[k]: v for k, v in data.items()}
+    _check_bid_price(campaign, fields.get("price_paise"))
     try:
         with transaction.atomic():
-            bid = Bid.objects.create(campaign=campaign, creator=creator, **{_BID_FIELDS[k]: v for k, v in data.items()})
+            existing = (
+                Bid.objects.select_for_update()
+                .filter(campaign=campaign, creator=creator)
+                .first()
+            )
+            if existing is not None:
+                if existing.status != BidStatus.WITHDRAWN:
+                    raise Conflict("You already bid on this campaign. Edit your bid instead.", code="BID_EXISTS")
+                for field, value in fields.items():
+                    setattr(existing, field, value)
+                existing.status = BidStatus.PENDING
+                existing.version = F("version") + 1
+                existing.save(update_fields=[*fields.keys(), "status", "version", "updated_at"])
+                existing.refresh_from_db()
+                bid = existing
+            else:
+                bid = Bid.objects.create(campaign=campaign, creator=creator, **fields)
+
             notify(
                 user_id=campaign.brand.owner_id,
                 type="new_bid",
@@ -252,14 +301,15 @@ def create_bid(*, creator: Creator, campaign_id: UUID, data: dict[str, Any]) -> 
 
 
 def update_bid(*, creator: Creator, campaign_id: UUID, bid_id: UUID, data: dict[str, Any]) -> Bid:
-    _open_campaign_for_bidding(campaign_id)
+    campaign = _open_campaign_for_bidding(campaign_id)
+    changes = {_BID_FIELDS[k]: v for k, v in data.items()}
+    _check_bid_price(campaign, changes.get("price_paise"))
     with transaction.atomic():
         bid = Bid.objects.select_for_update().filter(pk=bid_id, campaign_id=campaign_id, creator=creator).first()
         if bid is None:
             raise NotFound()
         if bid.status != BidStatus.PENDING:
             raise Conflict("Only pending bids can be changed.", code="BID_NOT_PENDING")
-        changes = {_BID_FIELDS[k]: v for k, v in data.items()}
         for field, value in changes.items():
             setattr(bid, field, value)
         bid.version = F("version") + 1

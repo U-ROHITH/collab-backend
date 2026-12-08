@@ -28,7 +28,7 @@ class AdminBrandListView(APIView):
 
     @extend_schema(
         parameters=[
-            OpenApiParameter("q", str, description="Search by name, legal name, owner email", required=False),
+            OpenApiParameter("q", str, description="Search by name, legal name, owner email, phone", required=False),
             OpenApiParameter("status", str, description="User status: active, suspended, deactivated", required=False),
             OpenApiParameter("verified", bool, description="Filter registered verified brands", required=False),
             OpenApiParameter(
@@ -41,26 +41,29 @@ class AdminBrandListView(APIView):
         responses={200: AdminBrandListOutput(many=True)},
     )
     def get(self, request: Request) -> Response:
-        base_qs = Brand.objects.select_related("owner")
+        base_qs = Brand.objects.select_related("owner", "owner__kyc")
 
-        total_brands = base_qs.count()
-        suspended_brands = base_qs.filter(owner__status=UserStatus.SUSPENDED).count()
-
-        qs = base_qs
+        active_qs = base_qs.exclude(owner__status=UserStatus.DEACTIVATED)
+        total_brands = active_qs.count()
+        suspended_brands = active_qs.filter(owner__status=UserStatus.SUSPENDED).count()
 
         # Search query
         q = request.query_params.get("q")
+
+        # Status
+        status_param = request.query_params.get("status")
+        if status_param and status_param in UserStatus.values:
+            qs = base_qs.filter(owner__status=status_param)
+        else:
+            qs = active_qs
+
         if q:
             qs = qs.filter(
                 Q(name__icontains=q)
                 | Q(legal_name__icontains=q)
                 | Q(owner__email__icontains=q)
+                | Q(owner__phone__icontains=q)
             )
-
-        # Status
-        status_param = request.query_params.get("status")
-        if status_param and status_param in UserStatus.values:
-            qs = qs.filter(owner__status=status_param)
 
         # Verified
         verified_param = request.query_params.get("verified")
@@ -142,7 +145,7 @@ class AdminBrandDetailView(APIView):
 
     @extend_schema(responses={200: AdminBrandDetailOutput})
     def get(self, request: Request, id: UUID) -> Response:
-        brand = Brand.objects.select_related("owner").filter(pk=id).first()
+        brand = Brand.objects.select_related("owner", "owner__kyc").filter(pk=id).first()
         if brand is None:
             raise NotFound("Brand not found.")
         return Response(AdminBrandDetailOutput(brand).data)

@@ -71,8 +71,10 @@ class MeOutput(serializers.ModelSerializer):
         )
 
     def get_picture(self, obj: User) -> str | None:
+        from apps.core.media import sign_media_url
+
         creator, brand = getattr(obj, "creator", None), getattr(obj, "brand", None)
-        return (creator and creator.avatar_url) or (brand and brand.logo_url) or None
+        return sign_media_url((creator and creator.avatar_url) or (brand and brand.logo_url) or None)
 
     def get_hasPassword(self, obj: User) -> bool:  # noqa: N802
         """False for accounts created with a code or Google that never set a password."""
@@ -90,6 +92,35 @@ class MeOutput(serializers.ModelSerializer):
     def get_profileId(self, obj: User) -> str | None:  # noqa: N802
         profile = getattr(obj, "brand", None) if obj.role == Role.BRAND else getattr(obj, "creator", None)
         return str(profile.id) if profile else None
+
+
+class MeUpdateInput(StrictSerializer):
+    phone = serializers.CharField(max_length=20, required=False, allow_blank=True, allow_null=True)
+    fullName = serializers.CharField(max_length=120, required=False)  # noqa: N815
+
+    def validate_phone(self, value: str | None) -> str:
+        from apps.identity.services import normalize_phone
+
+        return normalize_phone(value or "")
+
+    def validate_fullName(self, value: str) -> str:  # noqa: N802
+        cleaned = value.strip()
+        if not cleaned:
+            raise serializers.ValidationError("Enter your full name.")
+        return cleaned
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        user = self.context.get("user")
+        if user is not None and not getattr(user, "phone", None) and "phone" not in attrs:
+            raise serializers.ValidationError({"phone": ["Mobile number is required."]})
+        return attrs
+
+
+class SelfDeleteInput(StrictSerializer):
+    reason = serializers.CharField(max_length=500, required=False, allow_blank=True, allow_null=True, default="")
+
+    def validate_reason(self, value: str | None) -> str:
+        return (value or "").strip()
 
 
 class AuthTokensOutput(serializers.Serializer):
@@ -146,6 +177,47 @@ class SignupCompleteInput(StrictSerializer):
 
     def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
         check_new_password(attrs, self.context.get("user"), required=False)
+        return attrs
+
+
+class RegisterInput(StrictSerializer):
+    email = serializers.EmailField(max_length=254)
+    phone = serializers.CharField(max_length=20, required=False, allow_blank=True, allow_null=True, default=None)
+    password = serializers.CharField(max_length=128, write_only=True, trim_whitespace=False)
+    confirmPassword = serializers.CharField(max_length=128, write_only=True, trim_whitespace=False)  # noqa: N815
+    role = serializers.ChoiceField(choices=[Role.BRAND, Role.CREATOR])
+    fullName = serializers.CharField(max_length=120)  # noqa: N815
+    brandName = serializers.CharField(max_length=120, required=False, allow_blank=True, default="")  # noqa: N815
+    displayName = serializers.CharField(max_length=80, required=False, allow_blank=True, default="")  # noqa: N815
+
+    def validate_email(self, value: str) -> str:
+        return value.strip().lower()
+
+    def validate_phone(self, value: str | None) -> str | None:
+        cleaned = (value or "").strip()
+        if not cleaned:
+            return None
+        from apps.core.exceptions import DomainError
+        from apps.identity.services import normalize_phone
+
+        try:
+            return normalize_phone(cleaned)
+        except DomainError as exc:
+            raise serializers.ValidationError(exc.message) from None
+
+    def validate_fullName(self, value: str) -> str:  # noqa: N802
+        cleaned = value.strip()
+        if not cleaned:
+            raise serializers.ValidationError("Enter your full name.")
+        return cleaned
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        probe_user = User(
+            email=attrs.get("email", ""),
+            phone=attrs.get("phone"),
+            full_name=attrs.get("fullName", ""),
+        )
+        check_new_password(attrs, probe_user, required=True)
         return attrs
 
 

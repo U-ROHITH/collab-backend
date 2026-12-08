@@ -125,12 +125,21 @@ def test_creators_cant_use_brand_kyc(creator: APIClient) -> None:
     assert creator.get(KYC).status_code == 403
 
 
-def test_unverified_brand_is_never_blocked(
+def test_unverified_brand_is_never_blocked_and_website_is_optional(
     new_brand: APIClient, make_creator: Any, campaign_payload: dict[str, Any]
 ) -> None:
     creator = make_creator("Verified Creator")
+
+    # Clearing/omitting brand website never blocks profile update or campaign publishing
+    w_empty = new_brand.patch("/v1/brands/me/", {"website": ""}, format="json")
+    assert w_empty.status_code == 200 and w_empty.json()["data"]["website"] == ""
+    w_null = new_brand.patch("/v1/brands/me/", {"website": None}, format="json")
+    assert w_null.status_code == 200 and w_null.json()["data"]["website"] == ""
+    assert new_brand.patch("/v1/brands/me/", {"website": "not a valid url"}, format="json").status_code == 400
+
     campaign = new_brand.post("/v1/campaigns/", campaign_payload, format="json")
     assert campaign.status_code == 201, campaign.json()
+
     offer = {
         "creatorId": str(creator.user.creator.id),
         "deliverable": "1 Reel",
@@ -141,9 +150,38 @@ def test_unverified_brand_is_never_blocked(
     }
     sent = new_brand.post("/v1/offers/", offer, format="json")
     assert sent.status_code == 201, sent.json()
-    # the creator (verified) accepts, which creates an order with an unverified brand
     accepted = creator.patch(
         f"/v1/creators/me/offers/{sent.json()['data']['id']}/", {"status": "accepted"}, format="json"
     )
     assert accepted.status_code == 200, accepted.json()
     assert accepted.json()["data"]["order"] is not None
+
+
+def test_brand_upi_bank_step_submits_masks_and_approves(new_brand: APIClient) -> None:
+    bad = new_brand.post(f"{KYC}bank/", {"upiId": "not_valid_upi"}, format="json")
+    assert bad.status_code == 400
+    assert "upiId" in bad.json()["error"]["details"]
+
+    ok = new_brand.post(
+        f"{KYC}bank/",
+        {"upiId": "nimbu.foods@okhdfcbank", "accountName": "Nimbu Foods Pvt Ltd"},
+        format="json",
+    )
+    assert ok.status_code == 200, ok.json()
+    assert ok.json()["data"]["status"] == "submitted"
+    assert "nimbu.foods@okhdfcbank" not in str(ok.content)
+
+    kyc = KycProfile.objects.get(user=new_brand.user)
+    assert kyc.payout_method == "upi"
+    assert kyc.upi_id_masked == "ni***@okhdfcbank"
+
+    vr = _verification(new_brand.user)
+    approve = _admin().post(f"/v1/admin/verifications/{vr.id}/approve/")
+    assert approve.status_code == 200, approve.json()
+    bank_detail = approve.json()["data"]["verification"]["bank"]
+    assert bank_detail["kind"] == "UPI"
+    assert bank_detail["masked"] == "ni***@okhdfcbank"
+    assert bank_detail["ifsc"] is None
+
+    status_data = new_brand.get(KYC).json()["data"]
+    assert status_data == {"status": "verified", "panVerified": False, "bankVerified": True, "rejectionReason": ""}

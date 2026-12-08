@@ -43,7 +43,10 @@ def make_brand(db: Any) -> Callable[..., APIClient]:
 
     def _make(name: str = "Nimbu Foods", kyc: bool = True) -> APIClient:
         n = next(counter)
-        user = User.objects.create_user(email=f"brand{n}-{name.replace(' ', '').lower()}@example.com")
+        user = User.objects.create_user(
+            email=f"brand{n}-{name.replace(' ', '').lower()}@example.com",
+            phone=f"+9198865{n:05d}",
+        )
         complete_signup(user=user, role="brand", full_name="Brand Owner", brand_name=name)
         if kyc:
             _verify_kyc(user)

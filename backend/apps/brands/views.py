@@ -15,6 +15,7 @@ from apps.brands.serializers import (
     CartAddInput,
     CartItemOutput,
     CheckoutInput,
+    HiddenCreatorsInput,
     ListAddCreatorInput,
     ListDetailOutput,
     ListInput,
@@ -23,6 +24,7 @@ from apps.brands.serializers import (
 from apps.core.exceptions import NotFound
 from apps.core.parties import brand_public
 from apps.identity.permissions import IsBrand, IsBrandOrCreator
+from apps.kyc.services import require_verified as require_kyc
 from apps.orders.serializers import OrderOutput
 
 
@@ -43,9 +45,10 @@ class BrandMeView(APIView):
 
     @extend_schema(request=BrandInput, responses=BrandOutput)
     def patch(self, request: Request) -> Response:
-        data = BrandInput(data=request.data, partial=True)
+        brand = my_brand(request)
+        data = BrandInput(data=request.data, partial=True, context={"user": brand.owner})
         data.is_valid(raise_exception=True)
-        return Response(BrandOutput(services.update_brand(brand=my_brand(request), data=data.validated_data)).data)
+        return Response(BrandOutput(services.update_brand(brand=brand, data=data.validated_data)).data)
 
 
 class ListsView(APIView):
@@ -147,6 +150,7 @@ class CheckoutView(APIView):
 
     @extend_schema(request=CheckoutInput, responses={201: OrderOutput(many=True)})
     def post(self, request: Request) -> Response:
+        require_kyc(request.user)
         data = CheckoutInput(data=request.data)
         data.is_valid(raise_exception=True)
         orders = services.checkout_cart(
@@ -156,11 +160,9 @@ class CheckoutView(APIView):
 
 
 class BrandPublicProfileView(APIView):
-    """A brand's public profile (name, logo, industry, website, city).
+    """A brand's public profile (name, logo, industry, website, city, location, about, openBriefs, pitch status).
 
-    Creators can see it once they have an offer, order or conversation with that brand. Open
-    campaigns stay anonymous (blind bidding), so a bid alone doesn't reveal the brand.
-    Brands can view their own.
+    Creators can view non-suspended brand profiles. Suspended brands return 404. Brands can view their own.
     """
 
     permission_classes = [IsBrandOrCreator]
@@ -175,11 +177,98 @@ class BrandPublicProfileView(APIView):
                 "industry": serializers.CharField(),
                 "website": serializers.URLField(allow_null=True),
                 "city": serializers.CharField(),
+                "location": serializers.CharField(),
+                "about": serializers.CharField(),
+                "openBriefs": serializers.ListField(child=serializers.DictField()),
+                "canPitch": serializers.BooleanField(),
+                "pitchBlockedUntil": serializers.CharField(allow_null=True),
+                "myPitch": serializers.DictField(allow_null=True),
             },
         )
     )
     def get(self, request: Request, brand_id: UUID) -> Response:
-        brand = Brand.objects.filter(pk=brand_id).first()
-        if brand is None or not services.can_view_brand(request.user, brand):
+        from django.utils import timezone
+
+        from apps.campaigns.models import Campaign, CampaignStatus, ModerationStatus
+        from apps.creators.serializers import money
+        from apps.identity.models import UserStatus
+        from apps.pitches.serializers import PitchOutput
+        from apps.pitches.services import pitch_status_for_creator
+
+        brand = Brand.objects.select_related("owner").filter(pk=brand_id).first()
+        if (
+            brand is None
+            or brand.owner.status == UserStatus.SUSPENDED
+            or not services.can_view_brand(request.user, brand)
+        ):
             raise NotFound()
-        return Response(brand_public(brand))
+
+        data = brand_public(brand)
+        data["location"] = brand.location or data.get("city") or ""
+        data["about"] = brand.about or ""
+
+        open_campaigns = Campaign.objects.filter(
+            brand=brand,
+            status=CampaignStatus.OPEN,
+            moderation_status=ModerationStatus.LIVE,
+            closes_at__gt=timezone.now(),
+        ).order_by("-created_at")
+        data["openBriefs"] = [
+            {
+                "id": str(c.id),
+                "title": c.title,
+                "platform": c.platform,
+                "deliverables": c.deliverables,
+                "budgetMin": money(c.budget_min_paise),
+                "budgetMax": money(c.budget_max_paise),
+                "closesAt": c.closes_at.date().isoformat() if hasattr(c.closes_at, "date") else str(c.closes_at),
+                "status": c.status,
+            }
+            for c in open_campaigns
+        ]
+
+        creator = getattr(request.user, "creator", None)
+        if creator:
+            p_status = pitch_status_for_creator(creator.id, brand.id)
+            data["canPitch"] = p_status["canPitch"]
+            data["pitchBlockedUntil"] = p_status["pitchBlockedUntil"]
+            data["myPitch"] = PitchOutput(p_status["myPitch"]).data if p_status["myPitch"] else None
+        else:
+            data["canPitch"] = False
+            data["pitchBlockedUntil"] = None
+            data["myPitch"] = None
+
+        return Response(data)
+
+
+class HiddenCreatorsView(APIView):
+    permission_classes = [IsBrand]
+    throttle_scope = "writes"
+
+    @extend_schema(responses=serializers.ListField(child=serializers.UUIDField()))
+    def get(self, request: Request) -> Response:
+        return Response(services.list_hidden_creator_ids(brand=my_brand(request)))
+
+    @extend_schema(request=HiddenCreatorsInput, responses=serializers.ListField(child=serializers.UUIDField()))
+    def put(self, request: Request) -> Response:
+        data = HiddenCreatorsInput(data=request.data)
+        data.is_valid(raise_exception=True)
+        ids = services.replace_hidden_creators(
+            brand=my_brand(request), creator_ids=data.validated_data["creatorIds"]
+        )
+        return Response(ids)
+
+
+class HiddenCreatorDetailView(APIView):
+    permission_classes = [IsBrand]
+    throttle_scope = "writes"
+
+    @extend_schema(request=None, responses={204: None})
+    def post(self, request: Request, creator_id: UUID) -> Response:
+        services.add_hidden_creator(brand=my_brand(request), creator_id=creator_id)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @extend_schema(responses={204: None})
+    def delete(self, request: Request, creator_id: UUID) -> Response:
+        services.remove_hidden_creator(brand=my_brand(request), creator_id=creator_id)
+        return Response(status=status.HTTP_204_NO_CONTENT)

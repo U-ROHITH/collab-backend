@@ -47,10 +47,13 @@ INSTALLED_APPS = [
     "apps.realtime",
     "apps.money",
     "apps.moderation",
+    "apps.pitches",
+    "apps.support",
 ]
 
 MIDDLEWARE = [
     "apps.core.middleware.HealthCheckMiddleware",  # first: before host validation and the HTTPS redirect
+    "apps.core.middleware.ServerTimingMiddleware",
     "django.middleware.security.SecurityMiddleware",
     "whitenoise.middleware.WhiteNoiseMiddleware",
     "apps.core.middleware.RequestIdMiddleware",
@@ -114,8 +117,15 @@ STORAGES = {
     "staticfiles": {"BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage"},
 }
 
-# Admin login (session + CSRF) needs the public origin when behind Render's proxy.
-CSRF_TRUSTED_ORIGINS = env.list("CSRF_TRUSTED_ORIGINS", default=[])
+# Admin login (session + CSRF) needs the public origin when behind a reverse proxy (Render / Caddy).
+CSRF_TRUSTED_ORIGINS = env.list(
+    "CSRF_TRUSTED_ORIGINS",
+    default=[
+        "https://linkloom.burntstack.in",
+        "https://api.linkloom.burntstack.in",
+        "https://linkloom-orcin.vercel.app",
+    ],
+)
 if _render_host := env("RENDER_EXTERNAL_HOSTNAME", default=""):
     CSRF_TRUSTED_ORIGINS.append(f"https://{_render_host}")
 
@@ -144,10 +154,22 @@ SUPABASE_SERVICE_ROLE_KEY = env("SUPABASE_SERVICE_ROLE_KEY", default="")
 STORAGE_PUBLIC_BUCKET = env("STORAGE_PUBLIC_BUCKET", default="public-media")
 STORAGE_PRIVATE_BUCKET = env("STORAGE_PRIVATE_BUCKET", default="private")
 GALLERY_MAX_ITEMS = 12
+PUBLIC_API_BASE_URL = env(
+    "PUBLIC_API_BASE_URL",
+    default=(f"https://{_render_hostname}" if _render_hostname else ""),
+).rstrip("/")
+MEDIA_SIGNED_URL_TTL_SECONDS = env.int("MEDIA_SIGNED_URL_TTL_SECONDS", default=3600)
+MEDIA_SIGNING_KEY = env("MEDIA_SIGNING_KEY", default="")
 
 # --- CORS -----------------------------------------------------------------------------------
-CORS_ALLOWED_ORIGINS = env.list("CORS_ALLOWED_ORIGINS", default=[])
-# Patterns for preview deployments, e.g. ^https://linkloom-frontend-[a-z0-9-]+\.vercel\.app$
+CORS_ALLOWED_ORIGINS = env.list(
+    "CORS_ALLOWED_ORIGINS",
+    default=[
+        "https://linkloom.burntstack.in",
+        "https://linkloom-orcin.vercel.app",
+    ],
+)
+# Optional regex patterns for origin allowlisting (empty by default).
 CORS_ALLOWED_ORIGIN_REGEXES = env.list("CORS_ALLOWED_ORIGIN_REGEXES", default=[])
 CORS_ALLOW_CREDENTIALS = False  # bearer tokens, not cookies
 # Off by default. Auth is a bearer header (never cookies), so even allow-all wouldn't let another site act as a
@@ -234,8 +256,15 @@ SPECTACULAR_SETTINGS = {
 # --- KYC / field encryption -----------------------------------------------------------------------
 DATA_ENCRYPTION_KEY = env("DATA_ENCRYPTION_KEY", default="")
 DATA_ENCRYPTION_KEY_VERSION = env.int("DATA_ENCRYPTION_KEY_VERSION", default=1)
-# Kill switch: when False, bids/offers/checkout/campaign creation no longer require verified KYC.
-KYC_ENFORCED = env.bool("KYC_ENFORCED", default=True)
+# KYC enforcement flags: creator KYC is required by default; brand KYC is optional.
+# Setting KYC_ENFORCED (or REQUIRE_KYC) explicitly acts as an optional global override for both roles.
+BRAND_KYC_ENFORCED = env.bool("BRAND_KYC_ENFORCED", default=False)
+CREATOR_KYC_ENFORCED = env.bool("CREATOR_KYC_ENFORCED", default=True)
+_raw_kyc_override = env("KYC_ENFORCED", default=env("REQUIRE_KYC", default=""))
+KYC_ENFORCED: bool | None = (
+    env.bool("KYC_ENFORCED", default=env.bool("REQUIRE_KYC", default=False)) if _raw_kyc_override != "" else None
+)
+REQUIRE_KYC: bool | None = None
 CAMPAIGN_MODERATION_ENFORCED = env.bool("CAMPAIGN_MODERATION_ENFORCED", default=True)
 # Payouts (Razorpay Route) aren't built. Stays False so the app hides withdraw/payout screens.
 PAYOUTS_ENABLED = False
@@ -291,7 +320,10 @@ ORDER_POLICY = {
     "auto_approve_hours": 72,
 }
 
+PITCH_DECLINE_COOLDOWN_DAYS = int(env.int("PITCH_DECLINE_COOLDOWN_DAYS", default=15))
+
 # --- Razorpay / payments ----------------------------------------------------------------------
+RAZORPAY_ENABLED = env.bool("RAZORPAY_ENABLED", default=False)
 RAZORPAY_KEY_ID = env("RAZORPAY_KEY_ID", default="rzp_test_collabmarketplace")
 RAZORPAY_KEY_SECRET = env("RAZORPAY_KEY_SECRET", default="test_secret_collab")
 RAZORPAY_WEBHOOK_SECRET = env("RAZORPAY_WEBHOOK_SECRET", default="test_webhook_secret")

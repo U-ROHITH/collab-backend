@@ -1,16 +1,36 @@
+from datetime import date
 from typing import Any
 
-from django.core.exceptions import ValidationError as DjangoValidationError
-from django.core.validators import URLValidator
+from django.utils import timezone
 from drf_spectacular.extensions import OpenApiSerializerFieldExtension
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
-from apps.core.serializers import MoneyField, StrictSerializer
+from apps.core.media import clean_submitted_media_url, sign_media_url
+from apps.core.serializers import MoneyField, StrictSerializer, normalize_upi_id
 from apps.creators.models import Creator, CreatorPackage, Platform, RepliesWithin, replies_within_label
 
 STATS_PLATFORMS = ("instagram", "youtube")
 STAT_KEYS = ("followersCount", "engagementRate", "avgViews")
+GENDER_CHOICES = ("female", "male", "non_binary", "other", "prefer_not_to_say")
+PORTFOLIO_PLATFORMS = ("instagram", "youtube", "web")
+
+
+def compute_age(dob: date | None) -> int | None:
+    """Return whole years of age from date of birth using IST local date."""
+    if dob is None:
+        return None
+    today = timezone.localdate()
+    return today.year - dob.year - ((today.month, today.day) < (dob.month, dob.day))
+
+
+def _infer_portfolio_platform(url: str) -> str:
+    low = (url or "").lower()
+    if "instagram.com" in low or "instagr.am" in low:
+        return "instagram"
+    if "youtube.com" in low or "youtu.be" in low:
+        return "youtube"
+    return "web"
 
 
 def money(paise: int | None) -> dict[str, Any] | None:
@@ -171,7 +191,11 @@ class PackageInput(StrictSerializer):
     description = serializers.CharField(max_length=2000, required=False, allow_blank=True)
     platform = serializers.ChoiceField(choices=Platform.choices)
     deliverables = serializers.CharField(max_length=200)
-    price = MoneyField(help_text="Integer paise")
+    price = MoneyField(
+        min_value=100_000,
+        max_value=10_000_000,
+        help_text="Integer paise (₹1,000 to ₹1,00,000)",
+    )
     deliveryDays = serializers.IntegerField(min_value=1, max_value=90)  # noqa: N815
     active = serializers.BooleanField(required=False)
 
@@ -251,6 +275,7 @@ class RepliesWithinFieldExtension(OpenApiSerializerFieldExtension):
 class CreatorCardOutput(serializers.ModelSerializer):
     """Public view. Never includes contact details, payout info, or approval internals."""
 
+    userId = serializers.UUIDField(source="user_id", read_only=True)  # noqa: N815
     displayName = serializers.CharField(source="display_name")  # noqa: N815
     primaryPlatform = serializers.CharField(source="primary_platform", allow_null=True)  # noqa: N815
     repliesWithin = RepliesWithinField(source="replies_within", allow_null=True)  # noqa: N815
@@ -266,6 +291,8 @@ class CreatorCardOutput(serializers.ModelSerializer):
     city = serializers.SerializerMethodField()
     region = serializers.SerializerMethodField()
     languages = serializers.SerializerMethodField()
+    age = serializers.SerializerMethodField()
+    portfolio = serializers.SerializerMethodField()
     instagram = serializers.SerializerMethodField()
     youtube = serializers.SerializerMethodField()
     platforms = serializers.SerializerMethodField()
@@ -274,6 +301,7 @@ class CreatorCardOutput(serializers.ModelSerializer):
         model = Creator
         fields = (
             "id",
+            "userId",
             "slug",
             "displayName",
             "bio",
@@ -292,8 +320,10 @@ class CreatorCardOutput(serializers.ModelSerializer):
             "rating",
             "reviewCount",
             "startingPrice",
+            "age",
             "gender",
             "languages",
+            "portfolio",
             "instagram",
             "youtube",
             "platforms",
@@ -304,7 +334,7 @@ class CreatorCardOutput(serializers.ModelSerializer):
     # ── helpers ──────────────────────────────────────────────────────────────
 
     def get_photo(self, obj: Creator) -> str | None:
-        return obj.avatar_url or None
+        return sign_media_url(obj.avatar_url)
 
     def _social(self, obj: Creator) -> dict:
         return obj.social_media_links if isinstance(obj.social_media_links, dict) else {}
@@ -368,10 +398,49 @@ class CreatorCardOutput(serializers.ModelSerializer):
     def get_startingPrice(self, obj: Creator) -> dict[str, Any] | None:  # noqa: N802
         return money(getattr(obj, "starting_price", None))
 
+    def get_age(self, obj: Creator) -> int | None:
+        return compute_age(obj.dob)
 
-class GalleryItemOutput(serializers.Serializer):
+    def get_portfolio(self, obj: Creator) -> list[dict[str, str]]:
+        return serialize_portfolio_items(obj.portfolio)
+
+
+def serialize_portfolio_items(raw_items: Any) -> list[dict[str, str]]:
+    """Return portfolio items with signed media/redirect URLs, titles, and platforms."""
+    if not isinstance(raw_items, list):
+        return []
+    out: list[dict[str, str]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        raw_url = str(item.get("url") or "").strip()
+        if not raw_url:
+            continue
+        platform = str(item.get("platform") or "").strip().lower()
+        if platform not in PORTFOLIO_PLATFORMS:
+            platform = _infer_portfolio_platform(raw_url)
+        out.append({
+            "url": sign_media_url(raw_url) or raw_url,
+            "title": str(item.get("title") or "").strip(),
+            "platform": platform,
+        })
+    return out
+
+
+class GalleryLinkOutput(serializers.Serializer):
+    url = serializers.SerializerMethodField()
+    title = serializers.SerializerMethodField()
+
+    def get_url(self, obj: Any) -> str | None:
+        return sign_media_url(getattr(obj, "url", None)) or getattr(obj, "url", None)
+
+    def get_title(self, obj: Any) -> str:
+        upload = getattr(obj, "upload", None)
+        return (getattr(upload, "original_filename", "") or "") if upload else ""
+
+
+class GalleryItemOutput(GalleryLinkOutput):
     id = serializers.UUIDField()
-    url = serializers.URLField()
 
 
 class CreatorDetailOutput(CreatorCardOutput):
@@ -390,19 +459,62 @@ class CreatorDetailOutput(CreatorCardOutput):
 
 
 class CreatorSelfOutput(CreatorCardOutput):
+    email = serializers.SerializerMethodField()
+    phone = serializers.SerializerMethodField()
+    dateOfBirth = serializers.DateField(source="dob", read_only=True, allow_null=True)  # noqa: N815
     approvalStatus = serializers.CharField(source="approval_status")  # noqa: N815
+    upiId = serializers.SerializerMethodField()  # noqa: N815
     packages = PackageOutput(many=True, read_only=True)
     gallery = GalleryItemOutput(source="media", many=True, read_only=True)
 
     class Meta(CreatorCardOutput.Meta):
-        # dob is personal data: only the creator sees it, never the public card or detail.
-        fields = (*CreatorCardOutput.Meta.fields, "dob", "approvalStatus", "packages", "gallery")
+        # Personal/account data: only the creator (and admins) see these fields, never public views.
+        fields = (
+            *CreatorCardOutput.Meta.fields,
+            "email",
+            "phone",
+            "dob",
+            "dateOfBirth",
+            "upiId",
+            "approvalStatus",
+            "packages",
+            "gallery",
+        )
+
+    def get_email(self, obj: Creator) -> str | None:
+        return obj.user.email if obj.user else None
+
+    def get_phone(self, obj: Creator) -> str | None:
+        return obj.phone or (obj.user.phone if obj.user else None) or None
+
+    def get_upiId(self, obj: Creator) -> str | None:  # noqa: N802
+        return obj.upi_id or None
+
+
+class PortfolioItemInput(StrictSerializer):
+    url = serializers.CharField(max_length=2000)
+    title = serializers.CharField(max_length=200, required=False, allow_blank=True, default="")
+    platform = serializers.ChoiceField(choices=PORTFOLIO_PLATFORMS, required=False, allow_blank=True, default="")
+
+    def validate_url(self, value: str) -> str:
+        cleaned = clean_submitted_media_url(value, max_length=2000)
+        if not cleaned:
+            raise serializers.ValidationError("Enter a valid URL.")
+        return cleaned
+
+    def validate_title(self, value: str) -> str:
+        return value.strip()
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        if not attrs.get("platform"):
+            attrs["platform"] = _infer_portfolio_platform(attrs["url"])
+        return attrs
 
 
 class CreatorProfileInput(StrictSerializer):
     displayName = serializers.CharField(max_length=80, required=False)  # noqa: N815
     bio = serializers.CharField(max_length=2000, required=False, allow_blank=True)
-    categories = serializers.ListField(child=serializers.CharField(max_length=40), max_length=10, required=False)
+    categories = serializers.ListField(child=serializers.CharField(max_length=40), max_length=5, required=False)
     languages = serializers.ListField(child=serializers.CharField(max_length=40), required=False)
     location = serializers.CharField(max_length=80, required=False, allow_blank=True)
     city = serializers.CharField(max_length=80, required=False, allow_blank=True)
@@ -410,10 +522,16 @@ class CreatorProfileInput(StrictSerializer):
     primaryPlatform = serializers.ChoiceField(choices=Platform.choices, required=False)  # noqa: N815
     repliesWithin = RepliesWithinField(required=False)  # noqa: N815
     dob = serializers.DateField(required=False, allow_null=True)
-    gender = serializers.CharField(max_length=40, required=False, allow_blank=True)
-    avatarUrl = serializers.CharField(max_length=500, required=False, allow_blank=True, allow_null=True)  # noqa: N815
-    avatar = serializers.CharField(max_length=500, required=False, allow_blank=True, allow_null=True)
+    dateOfBirth = serializers.DateField(required=False, allow_null=True)  # noqa: N815
+    gender = serializers.ChoiceField(
+        choices=[*GENDER_CHOICES, ""], required=False, allow_blank=True, allow_null=True
+    )
+    phone = serializers.CharField(max_length=20, required=False, allow_blank=True, allow_null=True)
+    avatarUrl = serializers.CharField(max_length=2000, required=False, allow_blank=True, allow_null=True)  # noqa: N815
+    avatar = serializers.CharField(max_length=2000, required=False, allow_blank=True, allow_null=True)
     avatarUploadId = serializers.UUIDField(required=False, allow_null=True)  # noqa: N815
+    upiId = serializers.CharField(max_length=320, required=False, allow_blank=True, allow_null=True)  # noqa: N815
+    portfolio = serializers.ListField(child=PortfolioItemInput(), max_length=8, required=False)
     followerCount = FormIntegerField(min_value=0, max_value=2_000_000_000, required=False, allow_null=True)  # noqa: N815
     instagram = PlatformInputField(platform="instagram", required=False, allow_null=True)
     youtube = PlatformInputField(platform="youtube", required=False, allow_null=True)
@@ -425,15 +543,8 @@ class CreatorProfileInput(StrictSerializer):
     )
 
     def _clean_avatar(self, value: str | None) -> str:
-        """null or "" removes the photo. Otherwise an https URL: it's shown to everyone as an image/link."""
-        if not value:
-            return ""
-        value = value.strip()
-        try:
-            URLValidator(schemes=["https"])(value)
-        except DjangoValidationError:
-            raise serializers.ValidationError("Use an https:// image URL.") from None
-        return value
+        """null or "" removes the photo. Signed /v1/media/signed/ URLs unwrap to their verified source URL."""
+        return clean_submitted_media_url(value)
 
     def validate_avatarUrl(self, value: str | None) -> str:  # noqa: N802
         return self._clean_avatar(value)
@@ -441,10 +552,49 @@ class CreatorProfileInput(StrictSerializer):
     def validate_avatar(self, value: str | None) -> str:
         return self._clean_avatar(value)
 
+    def _validate_dob_value(self, value: date | None) -> date | None:
+        if value is None:
+            return None
+        if value > timezone.localdate():
+            raise serializers.ValidationError("Date of birth cannot be in the future.")
+        age = compute_age(value)
+        if age is not None and age < 18:
+            raise serializers.ValidationError("You must be at least 18 years old.")
+        return value
+
+    def validate_dob(self, value: date | None) -> date | None:
+        return self._validate_dob_value(value)
+
+    def validate_dateOfBirth(self, value: date | None) -> date | None:  # noqa: N802
+        return self._validate_dob_value(value)
+
+    def validate_phone(self, value: str | None) -> str | None:
+        from apps.identity.services import normalize_phone
+
+        raw = (value or "").strip()
+        user = self.context.get("user")
+        # Allow phoneless onboarding users (e.g. Google/email-OTP in /setup) to submit empty phone,
+        # while still preventing users who already have a phone from clearing it.
+        if not raw and user is not None and not getattr(user, "phone", None):
+            return None
+        return normalize_phone(raw)
+
+    def validate_upiId(self, value: str | None) -> str:  # noqa: N802
+        return normalize_upi_id(value)
+
     def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
         city, region = attrs.get("city"), attrs.get("region")
         if city is not None and region is not None and len(f"{city.strip()}, {region.strip()}") > 80:
             raise serializers.ValidationError({"location": ["City and region together must be under 80 characters."]})
+        if "gender" in attrs and attrs["gender"] is None:
+            attrs["gender"] = ""
+        if "dateOfBirth" in attrs:
+            dob_val = attrs.pop("dateOfBirth")
+            if "dob" in attrs and attrs["dob"] != dob_val:
+                raise serializers.ValidationError({"dateOfBirth": ["Conflicting dateOfBirth and dob values."]})
+            attrs["dob"] = dob_val
+        if attrs.get("phone") is None and "phone" in attrs:
+            attrs.pop("phone")
         return attrs
 
 
@@ -454,6 +604,9 @@ class CreatorSearchParams(StrictSerializer):
     location = serializers.CharField(max_length=80, required=False)
     platform = serializers.ChoiceField(choices=Platform.choices, required=False)
     verified = serializers.BooleanField(required=False)
+    gender = serializers.ChoiceField(choices=GENDER_CHOICES, required=False)
+    minAge = serializers.IntegerField(min_value=18, max_value=120, required=False)  # noqa: N815
+    maxAge = serializers.IntegerField(min_value=18, max_value=120, required=False)  # noqa: N815
     minPrice = serializers.IntegerField(min_value=0, required=False)  # noqa: N815
     maxPrice = serializers.IntegerField(min_value=0, required=False)  # noqa: N815
     minFollowers = serializers.IntegerField(min_value=0, required=False)  # noqa: N815

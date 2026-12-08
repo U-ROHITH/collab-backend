@@ -1,4 +1,6 @@
+import logging
 import re
+from datetime import timedelta
 from typing import Any
 from uuid import UUID
 
@@ -12,6 +14,7 @@ from apps.identity.models import AuditLog, User
 from apps.kyc.models import KycProfile, KycStatus
 from apps.uploads.models import Upload, UploadKind, UploadStatus
 
+logger = logging.getLogger(__name__)
 _EDITABLE = (KycStatus.NOT_STARTED, KycStatus.IN_PROGRESS, KycStatus.REJECTED, KycStatus.ACTION_NEEDED)
 
 
@@ -22,15 +25,30 @@ class KycRequired(Forbidden):
 
 def status_of(user: User | None) -> str:
     kyc = getattr(user, "kyc", None) if user else None
-    return kyc.status if kyc else KycStatus.NOT_STARTED
+    if not kyc:
+        return KycStatus.NOT_STARTED
+    return KycStatus.REJECTED if kyc.status == KycStatus.ACTION_NEEDED else kyc.status
+
+
+def is_kyc_enforced(user: User | None = None, *, role: str | None = None) -> bool:
+    """Check whether KYC is enforced for `user`/`role`. Global KYC_ENFORCED (or REQUIRE_KYC) overrides when set."""
+    global_override = getattr(settings, "KYC_ENFORCED", None)
+    if global_override is not None:
+        return bool(global_override)
+    legacy_override = getattr(settings, "REQUIRE_KYC", None)
+    if legacy_override is not None:
+        return bool(legacy_override)
+    effective_role = role or (getattr(user, "role", None) if user is not None else None)
+    if effective_role == "brand":
+        return bool(getattr(settings, "BRAND_KYC_ENFORCED", False))
+    if effective_role == "creator":
+        return bool(getattr(settings, "CREATOR_KYC_ENFORCED", True))
+    return bool(getattr(settings, "CREATOR_KYC_ENFORCED", True) or getattr(settings, "BRAND_KYC_ENFORCED", False))
 
 
 def require_verified(user: User) -> None:
-    """Gate for a creator's money-moving actions. Raises 403 KYC_REQUIRED unless verified (or enforcement is off).
-    Brand KYC is voluntary (refunds/compliance only), so brands are never blocked."""
-    if getattr(user, "role", None) == "brand":
-        return
-    if settings.KYC_ENFORCED and status_of(user) != KycStatus.VERIFIED:
+    """Gate for marketplace actions. Raises 403 KYC_REQUIRED unless verified when KYC is enforced for this user."""
+    if is_kyc_enforced(user) and status_of(user) != KycStatus.VERIFIED:
         raise KycRequired()
 
 
@@ -40,15 +58,15 @@ class CounterpartyKycPending(DomainError):
 
 
 def require_order_parties_verified(*, actor: User, brand_owner: User | None, creator_user: User | None) -> None:
-    """Every order needs both sides verified, whichever route creates it (bid select, offer accept,
-    checkout). The caller gets 403 KYC_REQUIRED for their own KYC, 422 COUNTERPARTY_KYC_PENDING for the other side's."""
-    if not settings.KYC_ENFORCED:
-        return
-    for party in (creator_user,):  # brand KYC is voluntary: only the creator (who gets paid) must be verified
+    """Enforce KYC for whichever party role currently requires verification."""
+    parties = [("brand", brand_owner), ("creator", creator_user)]
+    ordered = sorted(parties, key=lambda item: 0 if (item[1] is not None and item[1].pk == actor.pk) else 1)
+    for role, party in ordered:
+        if not is_kyc_enforced(party, role=role):
+            continue
         if party is None or status_of(party) != KycStatus.VERIFIED:
             if party is not None and party.pk == actor.pk:
                 raise KycRequired()
-            role = "creator" if party is creator_user else "brand"
             raise CounterpartyKycPending(f"This {role} hasn't finished KYC verification yet.")
 
 
@@ -69,10 +87,14 @@ def _locked_for_edit(user: User) -> KycProfile:
     return kyc
 
 
-def _save_step(kyc: KycProfile, fields: list[str]) -> KycProfile:
+def _save_step(kyc: KycProfile, fields: list[str], *, step_key: str | None = None) -> KycProfile:
+    update_fields = [*fields, "status", "updated_at"]
     if kyc.status == KycStatus.NOT_STARTED:
         kyc.status = KycStatus.IN_PROGRESS
-    kyc.save(update_fields=[*fields, "status", "updated_at"])
+    if step_key and kyc.requested_items and step_key in kyc.requested_items:
+        kyc.requested_items = [item for item in kyc.requested_items if item != step_key]
+        update_fields.append("requested_items")
+    kyc.save(update_fields=update_fields)
     return kyc
 
 
@@ -82,7 +104,7 @@ def save_pan(*, user: User, pan: str, name_on_pan: str) -> KycProfile:
         kyc.pan_name = name_on_pan
         kyc.pan_last4 = pan[-4:]
         kyc.pan_ciphertext = crypto.encrypt(pan, context=f"kyc.pan:{user.pk}")
-        return _save_step(kyc, ["pan_name", "pan_last4", "pan_ciphertext"])
+        return _save_step(kyc, ["pan_name", "pan_last4", "pan_ciphertext"], step_key="pan")
 
 
 def save_id(*, user: User, id_type: str, upload_id: UUID) -> KycProfile:
@@ -95,17 +117,60 @@ def save_id(*, user: User, id_type: str, upload_id: UUID) -> KycProfile:
         kyc = _locked_for_edit(user)
         kyc.id_type = id_type
         kyc.id_document = upload
-        return _save_step(kyc, ["id_type", "id_document"])
+        return _save_step(kyc, ["id_type", "id_document"], step_key="id")
 
 
-def save_bank(*, user: User, holder_name: str, account_number: str, ifsc: str) -> KycProfile:
+def mask_upi(upi: str) -> str:
+    upi = (upi or "").strip()
+    if "@" not in upi:
+        return "***" if upi else ""
+    local, domain = upi.split("@", 1)
+    prefix = local[:2] if len(local) > 2 else ""
+    return f"{prefix}***@{domain}"
+
+
+def save_bank(
+    *,
+    user: User,
+    holder_name: str = "",
+    account_number: str = "",
+    ifsc: str = "",
+    upi_id: str = "",
+    payout_method: str = "",
+) -> KycProfile:
+    has_bank = bool(account_number and ifsc)
+    has_upi = bool(upi_id)
+    method = payout_method or ("bank_transfer" if has_bank else "upi")
     with transaction.atomic():
         kyc = _locked_for_edit(user)
+        update_fields = ["payout_method", "bank_holder_name"]
+        kyc.payout_method = method
         kyc.bank_holder_name = holder_name
-        kyc.bank_account_last4 = account_number[-4:]
-        kyc.bank_account_ciphertext = crypto.encrypt(account_number, context=f"kyc.bank:{user.pk}")
-        kyc.bank_ifsc = ifsc
-        return _save_step(kyc, ["bank_holder_name", "bank_account_last4", "bank_account_ciphertext", "bank_ifsc"])
+        if has_bank:
+            kyc.bank_account_last4 = account_number[-4:]
+            kyc.bank_account_ciphertext = crypto.encrypt(account_number, context=f"kyc.bank:{user.pk}")
+            kyc.bank_ifsc = ifsc
+            update_fields.extend(["bank_account_last4", "bank_account_ciphertext", "bank_ifsc"])
+        elif method == "upi":
+            kyc.bank_account_last4 = ""
+            kyc.bank_account_ciphertext = ""
+            kyc.bank_ifsc = ""
+            update_fields.extend(["bank_account_last4", "bank_account_ciphertext", "bank_ifsc"])
+
+        if has_upi:
+            kyc.upi_id_masked = mask_upi(upi_id)
+            kyc.upi_id_ciphertext = crypto.encrypt(upi_id, context=f"kyc.upi:{user.pk}")
+            update_fields.extend(["upi_id_masked", "upi_id_ciphertext"])
+        elif method == "bank_transfer":
+            kyc.upi_id_masked = ""
+            kyc.upi_id_ciphertext = ""
+            update_fields.extend(["upi_id_masked", "upi_id_ciphertext"])
+        kyc = _save_step(kyc, update_fields, step_key="bank")
+        if has_upi and getattr(user, "role", None) == "creator":
+            from apps.creators.models import Creator
+
+            Creator.objects.filter(user=user).update(upi_id=upi_id)
+        return kyc
 
 
 _CHECK_LABELS = {
@@ -155,7 +220,7 @@ def _age_check(creator: Any) -> dict[str, Any]:
 
 def _name_check(pan_name: str, profile_name: str) -> dict[str, Any]:
     if not _norm(pan_name):
-        return _check("name_match", "fail", "Name on PAN is missing")
+        return _check("name_match", "warn", "Name on PAN is missing")
     if not _norm(profile_name):
         return _check("name_match", "warn", "Profile name is not set")
     if _similar(_norm(pan_name), _norm(profile_name)):
@@ -202,12 +267,16 @@ def run_automated_checks(user: User, kyc: KycProfile) -> list[dict[str, Any]]:
     checks = []
     if user.role == Role.CREATOR:
         checks.append(_age_check(getattr(user, "creator", None)))
-    checks.append(_name_check(pan_name, profile_name))
+    if kyc.pan_done or _norm(pan_name):
+        checks.append(_name_check(pan_name, profile_name))
     if user.role == Role.BRAND:
         checks += [_gstin_check(user, kyc, brand), _email_check(user, brand)]
     holder = (kyc.bank_holder_name or "").strip()
     if not _norm(holder):
-        checks.append(_check("bank_name_match", "fail", "Bank account holder name missing"))
+        if kyc.upi_done and not kyc.bank_account_ciphertext:
+            checks.append(_check("bank_name_match", "pass", f"UPI ID provided ({kyc.upi_id_masked})"))
+        else:
+            checks.append(_check("bank_name_match", "fail", "Bank account holder name missing"))
     elif _norm(pan_name):
         match = _similar(_norm(holder), _norm(pan_name))
         verb = "matches" if match else "differs from"
@@ -225,7 +294,7 @@ def submit(*, user: User) -> KycProfile:
 
     with transaction.atomic():
         kyc = _locked_for_edit(user)
-        steps = {"pan": kyc.pan_done, "id": kyc.id_done, "bank": kyc.bank_done}
+        steps = {"id": kyc.id_done, "bank": kyc.bank_done}
         missing = [name for name, done in steps.items() if not done]
         if missing:
             raise DomainError(f"Finish these steps first: {', '.join(missing)}.", code="KYC_INCOMPLETE")
@@ -257,6 +326,22 @@ def open_verification(user: User, kyc: KycProfile, *, adjust_checks: Any = None)
     from apps.identity.models import Role, UserStatus
     from apps.kyc.models import VerificationKind, VerificationRequest, VerificationStatus
     from apps.notifications.services import notify
+
+    if user.role == Role.CREATOR:
+        from apps.creators.models import Creator
+
+        if not getattr(user, "creator", None) and not Creator.objects.filter(user=user).exists():
+            from apps.creators.services import create_creator_for_user
+
+            display_name = user.full_name or (user.email or "").split("@")[0] or "Creator"
+            create_creator_for_user(user=user, display_name=display_name)
+    elif user.role == Role.BRAND:
+        from apps.brands.models import Brand
+
+        if not getattr(user, "brand", None) and not Brand.objects.filter(owner=user).exists():
+            from apps.brands.services import create_brand_for_user
+
+            create_brand_for_user(user=user, name=user.full_name or "Brand")
 
     checks = run_automated_checks(user, kyc)
     if adjust_checks is not None:
@@ -308,6 +393,26 @@ def open_verification(user: User, kyc: KycProfile, *, adjust_checks: Any = None)
         )
 
 
+def send_verification_outbound(user: Any, title: str, body: str) -> None:
+    """Dispatch verification outcome email and SMS best-effort without failing the review transaction."""
+    if not user:
+        return
+    from apps.identity import providers
+
+    email = getattr(user, "email", None)
+    phone = getattr(user, "phone", None)
+    if email:
+        try:
+            providers.send_email_message(email, title, body)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to send verification email to %s: %s", email, exc)
+    if phone:
+        try:
+            providers.send_sms_message(phone, f"{title}: {body}")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to send verification SMS to %s: %s", phone, exc)
+
+
 def _kind_of(user: User) -> str:
     from apps.identity.models import Role
     from apps.kyc.models import VerificationKind
@@ -322,9 +427,22 @@ def approval_side_effects(*, kind: str, user_id: Any, checks: list[dict[str, Any
     from apps.kyc.models import VerificationKind
 
     if kind == VerificationKind.CREATOR:
+        from apps.core.public_cache import invalidate
         from apps.creators.models import ApprovalStatus, Creator
+        from apps.identity.models import Role
 
-        Creator.objects.filter(user_id=user_id).update(approval_status=ApprovalStatus.APPROVED)
+        updated = Creator.objects.filter(user_id=user_id).update(approval_status=ApprovalStatus.APPROVED)
+        if not updated:
+            user = User.objects.filter(pk=user_id, role=Role.CREATOR).first()
+            if user is not None:
+                from apps.creators.services import create_creator_for_user
+
+                creator = create_creator_for_user(
+                    user=user,
+                    display_name=user.full_name or (user.email or "").split("@")[0] or "Creator",
+                )
+                Creator.objects.filter(pk=creator.pk).update(approval_status=ApprovalStatus.APPROVED)
+        invalidate()
     elif kind == VerificationKind.BRAND:
         gstin_checked = any(c.get("key") == "gstin_pan_match" and c.get("result") == "pass" for c in checks or [])
         if gstin_checked:
@@ -357,6 +475,8 @@ def review(*, actor: User, kyc_id: UUID, approve: bool, reason: str = "") -> Kyc
         kyc.bank_verified = approve and kyc.bank_done
         kyc.rejection_reason = "" if approve else reason.strip()[:300]
         kyc.review_message = "" if approve else reason.strip()[:300]
+        if approve:
+            kyc.requested_items = []
         kyc.reviewed_at = timezone.now()
         kyc.reviewed_by = actor
         kyc.save(
@@ -364,6 +484,7 @@ def review(*, actor: User, kyc_id: UUID, approve: bool, reason: str = "") -> Kyc
                 "status",
                 "rejection_reason",
                 "review_message",
+                "requested_items",
                 "reviewed_at",
                 "reviewed_by",
                 "pan_verified",
@@ -386,39 +507,75 @@ def review(*, actor: User, kyc_id: UUID, approve: bool, reason: str = "") -> Kyc
         )
     from apps.notifications.services import notify
 
+    title = "KYC Verified" if approve else "KYC Verification Rejected"
+    body = "Your KYC verification has been approved." if approve else kyc.rejection_reason
     notify(
         user_id=kyc.user_id,
         type=f"kyc_{kyc.status}",
-        title="KYC verified" if approve else "KYC needs changes",
+        title=title,
+        body=body if not approve else "",
         data={"reason": kyc.rejection_reason} if not approve else {},
     )
+    send_verification_outbound(kyc.user, title, body)
     return kyc
+
+
+def _pending_review_eta(k: KycProfile) -> Any:
+    if k.status != KycStatus.PENDING:
+        return None
+    if k.pk:
+        from apps.kyc.models import VerificationRequest, VerificationStatus
+
+        sla = (
+            VerificationRequest.objects.filter(kyc_profile=k, status=VerificationStatus.PENDING)
+            .order_by("-submitted_at")
+            .values_list("sla_due_at", flat=True)
+            .first()
+        )
+        if sla is not None:
+            return sla
+    if k.submitted_at:
+        hours = 48 if (k.user_id and getattr(k.user, "role", None) == "brand") else 24
+        return k.submitted_at + timedelta(hours=hours)
+    return None
 
 
 def summary(kyc: KycProfile | None) -> dict[str, Any]:
     """Masked view for the owner. Never includes the full PAN or account number."""
     k = kyc or KycProfile()
+    wire_status = KycStatus.REJECTED if k.status == KycStatus.ACTION_NEEDED else k.status
+    requested = set(k.requested_items or [])
+    reason = k.rejection_reason or (k.review_message[:300] if wire_status == KycStatus.REJECTED else "") or None
     review_data = None
-    if k.status in (KycStatus.REJECTED, KycStatus.ACTION_NEEDED, KycStatus.VERIFIED) or k.reviewed_at:
+    if wire_status in (KycStatus.REJECTED, KycStatus.VERIFIED) or k.reviewed_at:
         review_data = {
-            "reason": k.rejection_reason or None,
+            "reason": reason,
             "requestedItems": list(k.requested_items or []),
-            "message": k.review_message or (k.rejection_reason if k.status == KycStatus.REJECTED else None),
+            "message": k.review_message or (reason if wire_status == KycStatus.REJECTED else None),
             "decidedAt": k.reviewed_at,
         }
+    bank_step: dict[str, Any] = {
+        "done": k.bank_done and ("bank" not in requested),
+        "payoutMethod": k.payout_method
+        or ("bank_transfer" if k.bank_account_ciphertext else ("upi" if k.upi_id_ciphertext else None)),
+        "accountHolderName": k.bank_holder_name or None,
+        "accountLast4": k.bank_account_last4 or None,
+        "ifsc": k.bank_ifsc or None,
+        "upiId": k.upi_id_masked or None,
+    }
     return {
-        "status": k.status,
-        "rejectionReason": k.rejection_reason or None,
+        "status": wire_status,
+        "rejectionReason": reason,
         "submittedAt": k.submitted_at,
+        "reviewEtaAt": _pending_review_eta(k),
         "steps": {
-            "pan": {"done": k.pan_done, "nameOnPan": k.pan_name or None, "panLast4": k.pan_last4 or None},
-            "id": {"done": k.id_done, "idType": k.id_type or None},
-            "bank": {
-                "done": k.bank_done,
-                "accountHolderName": k.bank_holder_name or None,
-                "accountLast4": k.bank_account_last4 or None,
-                "ifsc": k.bank_ifsc or None,
+            "pan": {
+                "done": k.pan_done and ("pan" not in requested),
+                "nameOnPan": k.pan_name or None,
+                "panLast4": k.pan_last4 or None,
             },
+            "id": {"done": k.id_done and ("id" not in requested), "idType": k.id_type or None},
+            "bank": bank_step,
         },
         "review": review_data,
     }

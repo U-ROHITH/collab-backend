@@ -4,16 +4,45 @@ from rest_framework import serializers
 
 from apps.core.dates import LocalDateField
 from apps.core.parties import brand_public, creator_public
-from apps.core.serializers import HttpsURLField, StrictSerializer
+from apps.core.serializers import (
+    HttpsURLField,
+    MoneyField,
+    StrictSerializer,
+    normalize_12_digit_utr,
+)
 from apps.creators.serializers import money
 from apps.orders import state_machine
-from apps.orders.models import Deliverable, Dispute, Order, OrderStatus, Review
+from apps.orders.models import Deliverable, Dispute, Order, OrderStatus, PaymentStatus, Review
+from apps.support.serializers import SupportTicketDetailOutput
+
+ORDER_STATUS_LABELS: dict[str, str] = {
+    OrderStatus.AWAITING_PAYMENT: "Awaiting payment",
+    OrderStatus.FUNDED: "In escrow",
+    OrderStatus.DRAFT_SUBMITTED: "Draft submitted",
+    OrderStatus.REVISION_REQUESTED: "Revision requested",
+    OrderStatus.APPROVED: "approved, payout pending",
+    OrderStatus.COMPLETED: "Completed",
+    OrderStatus.CANCELLED: "Cancelled",
+    OrderStatus.REFUND_PENDING: "Refund pending",
+    OrderStatus.REFUNDED: "Refunded",
+    OrderStatus.DISPUTED: "Disputed",
+}
+
+
+def get_order_status_label(status_value: str) -> str:
+    """Human-readable label for an OrderStatus, preserving 'approved, payout pending'."""
+    return ORDER_STATUS_LABELS.get(status_value, status_value)
 
 
 class OrderOutput(serializers.ModelSerializer):
+    statusLabel = serializers.SerializerMethodField()  # noqa: N815
+    paymentStatus = serializers.CharField(source="payment_status")  # noqa: N815
+    price = serializers.SerializerMethodField()
     brand = serializers.SerializerMethodField()
     creator = serializers.SerializerMethodField()
     amounts = serializers.SerializerMethodField()
+    paymentClaim = serializers.SerializerMethodField()  # noqa: N815
+    refund = serializers.SerializerMethodField()
     usageRights = serializers.JSONField(source="usage_rights")  # noqa: N815
     sourceType = serializers.CharField(source="source_type")  # noqa: N815
     deliveryDays = serializers.IntegerField(source="delivery_days")  # noqa: N815
@@ -23,6 +52,8 @@ class OrderOutput(serializers.ModelSerializer):
     fundedAt = serializers.DateTimeField(source="funded_at")  # noqa: N815
     approvedAt = serializers.DateTimeField(source="approved_at")  # noqa: N815
     completedAt = serializers.DateTimeField(source="completed_at")  # noqa: N815
+    releasedAt = serializers.DateTimeField(source="released_at")  # noqa: N815
+    refundedAt = serializers.DateTimeField(source="refunded_at")  # noqa: N815
     allowedActions = serializers.SerializerMethodField()  # noqa: N815
     cancelReason = serializers.SerializerMethodField()  # noqa: N815
     review = serializers.SerializerMethodField()
@@ -33,13 +64,18 @@ class OrderOutput(serializers.ModelSerializer):
         fields = (
             "id",
             "status",
+            "statusLabel",
+            "paymentStatus",
             "version",
             "title",
             "deliverables",
             "brief",
             "brand",
             "creator",
+            "price",
             "amounts",
+            "paymentClaim",
+            "refund",
             "usageRights",
             "sourceType",
             "deliveryDays",
@@ -50,10 +86,39 @@ class OrderOutput(serializers.ModelSerializer):
             "fundedAt",
             "approvedAt",
             "completedAt",
+            "releasedAt",
+            "refundedAt",
             "allowedActions",
             "cancelReason",
             "review",
         )
+
+    def get_statusLabel(self, obj: Order) -> str:  # noqa: N802
+        return get_order_status_label(obj.status)
+
+    def get_price(self, obj: Order) -> dict[str, Any]:
+        return money(obj.subtotal_paise)  # type: ignore[return-value]
+
+    def get_paymentClaim(self, obj: Order) -> dict[str, Any] | None:  # noqa: N802
+        if not obj.payment_utr and obj.payment_claimed_amount_paise is None and not obj.payment_claim_rejected_reason:
+            return None
+        return {
+            "utr": obj.payment_utr or None,
+            "amount": money(obj.payment_claimed_amount_paise) if obj.payment_claimed_amount_paise is not None else None,
+            "claimedAt": obj.payment_claimed_at,
+            "rejectedReason": obj.payment_claim_rejected_reason or None,
+        }
+
+    def get_refund(self, obj: Order) -> dict[str, Any] | None:
+        if obj.payment_status != PaymentStatus.REFUNDED and not obj.refunded_at:
+            return None
+        amt = obj.refund_amount_paise if obj.refund_amount_paise is not None else obj.brand_total_paise
+        return {
+            "utr": obj.refund_utr or None,
+            "amount": money(amt),
+            "note": obj.refund_note or None,
+            "refundedAt": obj.refunded_at,
+        }
 
     def get_brand(self, obj: Order) -> dict[str, Any]:
         return brand_public(obj.brand)
@@ -109,7 +174,12 @@ class DeliverableOutput(serializers.ModelSerializer):
         if u is None:
             return None
         # Private file: fetch a short-lived link from GET /v1/uploads/{uploadId}/download-url/
-        return {"uploadId": str(u.id), "contentType": u.content_type, "size": u.size_bytes}
+        return {
+            "uploadId": str(u.id),
+            "fileName": u.original_filename or None,
+            "contentType": u.content_type,
+            "size": u.size_bytes,
+        }
 
 
 class DeliverableInput(StrictSerializer):
@@ -212,3 +282,29 @@ class DisputeDetailOutput(serializers.ModelSerializer):
             "resolvedAt",
             "createdAt",
         )
+
+
+class PaymentClaimInput(StrictSerializer):
+    utr = serializers.CharField(max_length=64)
+    amount = MoneyField()
+
+    def to_internal_value(self, data: Any) -> Any:
+        if isinstance(data, dict) and "amount" in data:
+            raw_amt = data["amount"]
+            if isinstance(raw_amt, (bool, float)) or (isinstance(raw_amt, str) and "." in raw_amt):
+                raise serializers.ValidationError({"amount": ["Enter a whole number in paise."]})
+        return super().to_internal_value(data)
+
+    def validate_utr(self, value: str) -> str:
+        return normalize_12_digit_utr(value)
+
+
+class PaymentClaimOutput(serializers.Serializer):
+    order = OrderOutput()
+    ticket = SupportTicketDetailOutput()
+    orderId = serializers.UUIDField()  # noqa: N815
+    orderStatus = serializers.CharField()  # noqa: N815
+    paymentStatus = serializers.CharField()  # noqa: N815
+    utr = serializers.CharField()
+    amount = serializers.DictField()
+    claimedAt = serializers.DateTimeField()  # noqa: N815

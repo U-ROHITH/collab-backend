@@ -11,7 +11,12 @@ from apps.kyc.admin_serializers import AdminAuditOutput
 class AdminCampaignListBrandOutput(serializers.Serializer):
     id = serializers.UUIDField()
     name = serializers.CharField()
-    logoUrl = serializers.CharField(source="logo_url", allow_null=True)  # noqa: N815
+    logoUrl = serializers.SerializerMethodField()  # noqa: N815
+
+    def get_logoUrl(self, obj: Any) -> str | None:  # noqa: N802
+        from apps.core.media import sign_media_url
+
+        return sign_media_url(getattr(obj, "logo_url", None))
 
 
 class AdminCampaignBrandOutput(serializers.Serializer):
@@ -20,32 +25,12 @@ class AdminCampaignBrandOutput(serializers.Serializer):
     legalName = serializers.CharField(source="legal_name", allow_blank=True, default="")  # noqa: N815
     gstin = serializers.CharField(allow_blank=True, default="")
     regVerified = serializers.BooleanField(source="reg_verified", default=False)  # noqa: N815
-    logoUrl = serializers.CharField(source="logo_url", allow_null=True)  # noqa: N815
+    logoUrl = serializers.SerializerMethodField()  # noqa: N815
 
+    def get_logoUrl(self, obj: Any) -> str | None:  # noqa: N802
+        from apps.core.media import sign_media_url
 
-class AdminCampaignSignalOutput(serializers.Serializer):
-    key = serializers.CharField()
-    label = serializers.CharField()
-    result = serializers.ChoiceField(choices=["pass", "warn", "fail"])
-    text = serializers.CharField()
-    blocking = serializers.BooleanField(default=False)
-
-
-class AdminCampaignBidsSummaryOutput(serializers.Serializer):
-    total = serializers.IntegerField()
-    pending = serializers.IntegerField()
-    held = serializers.IntegerField()
-    selected = serializers.IntegerField()
-    rejected = serializers.IntegerField()
-
-
-class AdminCampaignModerationDetailOutput(serializers.Serializer):
-    status = serializers.CharField()
-    reason = serializers.CharField(allow_null=True)
-    ruleBroken = serializers.CharField(allow_null=True)  # noqa: N815
-    changedFields = serializers.ListField(child=serializers.CharField())  # noqa: N815
-    moderatedAt = serializers.DateTimeField(allow_null=True)  # noqa: N815
-    moderatedBy = serializers.CharField(allow_null=True)  # noqa: N815
+        return sign_media_url(getattr(obj, "logo_url", None))
 
 
 class AdminCampaignListOutput(serializers.ModelSerializer):
@@ -65,6 +50,7 @@ class AdminCampaignListOutput(serializers.ModelSerializer):
             "id",
             "title",
             "platform",
+            "status",
             "brand",
             "budgetMin",
             "budgetMax",
@@ -102,7 +88,6 @@ class AdminCampaignDetailOutput(AdminCampaignListOutput):
             "brief",
             "deliverables",
             "closesAt",
-            "status",
             "usageRights",
             "signals",
             "bidsSummary",
@@ -146,6 +131,7 @@ class AdminCampaignRejectInput(StrictSerializer):
 
 class AdminCampaignReasonInput(StrictSerializer):
     reason = serializers.CharField(min_length=4, max_length=500)
+    note = serializers.CharField(required=False, allow_blank=True, max_length=1000, default="")
 
 
 class AdminCampaignActionResult(serializers.Serializer):
