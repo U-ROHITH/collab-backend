@@ -14,18 +14,23 @@ TICKET_TTL_SECONDS = 30
 _PREFIX = "ws_ticket:"
 
 
-def issue_ticket(user_id: Any) -> str:
+APP, ADMIN = "app", "admin"  # who the ticket was issued to: the creator/brand app or the admin console
+
+
+def issue_ticket(user_id: Any, audience: str = APP) -> str:
     ticket = secrets.token_urlsafe(32)
-    cache.set(_PREFIX + ticket, str(user_id), TICKET_TTL_SECONDS)
+    cache.set(_PREFIX + ticket, f"{audience}:{user_id}", TICKET_TTL_SECONDS)
     return ticket
 
 
-def consume_ticket(ticket: str) -> str | None:
+def consume_ticket(ticket: str) -> tuple[str, str] | None:
+    """(audience, user_id) for a valid unused ticket, else None."""
     if not ticket or len(ticket) > 100:
         return None
     key = _PREFIX + ticket
-    user_id = cache.get(key)
+    value = cache.get(key)
     # delete() returns True only for the caller that actually removed it -> single use even under races.
-    if user_id is None or not cache.delete(key):
+    if value is None or not cache.delete(key):
         return None
-    return user_id
+    audience, _, user_id = str(value).rpartition(":")
+    return (audience or APP), user_id

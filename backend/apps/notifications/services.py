@@ -7,7 +7,15 @@ from apps.core.exceptions import NotFound
 from apps.notifications.models import Notification
 
 
-def notify(*, user_id: Any, type: str, title: str, body: str = "", data: dict[str, Any] | None = None) -> Notification:  # noqa: A002
+def notify(  # noqa: PLR0913
+    *,
+    user_id: Any,
+    type: str,  # noqa: A002
+    title: str,
+    body: str = "",
+    data: dict[str, Any] | None = None,
+    push: bool = True,
+) -> Notification:
     """In-app notification, written in the caller's transaction (rolls back with it).
 
     Also pushed live over WebSocket after commit. Web push and email come later (outbox).
@@ -15,6 +23,8 @@ def notify(*, user_id: Any, type: str, title: str, body: str = "", data: dict[st
     from apps.realtime.push import push_to_user
 
     n = Notification.objects.create(user_id=user_id, type=type, title=title, body=body, data=data or {})
+    if not push:
+        return n
     push_to_user(
         user_id,
         {
@@ -33,9 +43,18 @@ def notify_admins(
     data: dict[str, Any] | None = None,
 ) -> list[Notification]:
     from apps.identity.models import Role, User, UserStatus
+    from apps.notifications.admin_views import AdminNotificationOutput
+    from apps.realtime.push import push_to_user
 
-    admins = User.objects.filter(role=Role.ADMIN, is_staff=True, status=UserStatus.ACTIVE)
-    return [notify(user_id=adm.id, type=type, title=title, body=body, data=data) for adm in admins]
+    admins = User.objects.filter(role=Role.ADMIN, is_staff=True, status=UserStatus.ACTIVE).values_list("id", flat=True)
+    created = []
+    for admin_id in admins:
+        n = notify(user_id=admin_id, type=type, title=title, body=body, data=data, push=False)
+        # The console gets the same shape as GET /v1/admin/system/notifications/, so it can prepend it as-is and
+        # refresh its badge counts.
+        push_to_user(admin_id, {"event": "notification", "notification": dict(AdminNotificationOutput(n).data)})
+        created.append(n)
+    return created
 
 
 def mark_read(*, user: Any, notification_id: UUID) -> Notification:

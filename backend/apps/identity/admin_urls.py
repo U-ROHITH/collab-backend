@@ -1,10 +1,12 @@
 from django.urls import include, path
 
 from apps.identity.admin_mfa import AdminTeamListView, AdminTeamMfaResetView
+from apps.realtime.views import AdminRealtimeTicketView
 
 urlpatterns = [
     path("auth/", include("apps.identity.admin_auth_urls")),
     path("users/", include("apps.identity.admin_user_urls")),
+    path("realtime/ticket/", AdminRealtimeTicketView.as_view(), name="admin_realtime_ticket"),
     path("team/", AdminTeamListView.as_view(), name="admin_team_list"),
     path("team/<uuid:admin_id>/mfa/reset/", AdminTeamMfaResetView.as_view(), name="admin_team_mfa_reset"),
     path("verifications/", include("apps.kyc.admin_urls")),

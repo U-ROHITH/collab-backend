@@ -12,9 +12,33 @@ from apps.identity.models import AdminRole
 from apps.identity.permissions import RequireAdminRoles
 from apps.notifications.models import Notification
 
+# The console's bell groups notifications into these kinds; `type` keeps the exact event.
+_KIND_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("verification_", "verify"),
+    ("kyc", "verify"),
+    ("report", "report"),
+    ("abuse", "report"),
+    ("dispute", "dispute"),
+    ("bid", "bids"),
+    ("new_bid", "bids"),
+    ("payment", "payment"),
+    ("payout", "payment"),
+    ("withdrawal", "payment"),
+    ("order_funded", "payment"),
+    ("order_refunded", "payment"),
+    ("campaign", "campaign"),
+    ("support", "support"),
+    ("audit", "audit"),
+)
+
+
+def notification_kind(type_: str) -> str:
+    """verify, report, dispute, bids, payment, campaign, audit or support (audit for anything else)."""
+    return next((kind for prefix, kind in _KIND_PREFIXES if type_.startswith(prefix)), "audit")
+
 
 class AdminNotificationOutput(serializers.ModelSerializer):
-    kind = serializers.CharField(source="type")
+    kind = serializers.SerializerMethodField()
     read = serializers.SerializerMethodField()
     isRead = serializers.SerializerMethodField()  # noqa: N815
     readAt = serializers.DateTimeField(source="read_at", allow_null=True)  # noqa: N815
@@ -38,6 +62,9 @@ class AdminNotificationOutput(serializers.ModelSerializer):
             "targetId",
             "createdAt",
         )
+
+    def get_kind(self, obj: Notification) -> str:
+        return notification_kind(obj.type)
 
     def get_read(self, obj: Notification) -> bool:
         return obj.read_at is not None

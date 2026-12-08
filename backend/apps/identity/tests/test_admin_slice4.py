@@ -497,7 +497,7 @@ def test_admin_notifications_extended_fields(creator: APIClient) -> None:
     items = resp.json()["data"]
     match = next((item for item in items if item["id"] == str(notif.id)), None)
     assert match is not None
-    assert match["kind"] == "support_reply"
+    assert match["kind"] == "support"  # bell category (work list item 6); `type` keeps the event
     assert match["type"] == "support_reply"
     assert match["read"] is False
     assert match["isRead"] is False

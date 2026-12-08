@@ -357,3 +357,26 @@ def test_admin_ticket_search_by_subject_brand_and_number(make_brand: Any) -> Non
         assert r.status_code == 200, q
         assert [x["id"] for x in r.json()["data"]] == [str(t.id)], q
     assert adm.get("/v1/admin/support/tickets/?q=nomatch").json()["data"] == []
+
+
+@pytest.mark.parametrize(
+    ("type_", "kind"),
+    [
+        ("verification_submitted", "verify"),
+        ("kyc_reminder", "verify"),
+        ("report_actioned", "report"),
+        ("dispute_opened", "dispute"),
+        ("new_bid", "bids"),
+        ("bid_selected", "bids"),
+        ("payment_claim_submitted", "payment"),
+        ("payout_sent", "payment"),
+        ("withdrawal_requested", "payment"),
+        ("campaign_submitted", "campaign"),
+        ("support_new", "support"),
+        ("account_suspended", "audit"),
+    ],
+)
+def test_notification_kind_categories(type_: str, kind: str) -> None:
+    from apps.notifications.admin_views import notification_kind
+
+    assert notification_kind(type_) == kind
