@@ -343,3 +343,17 @@ def test_category_slugs_unique_on_create_and_rename() -> None:
     other = adm.post(url, {"name": "Travel"}, format="json").json()["data"]
     r = adm.patch(f"{url}{other['id']}/", {"name": "Food & Drink"}, format="json")
     assert r.status_code == 200 and r.json()["data"]["slug"] == "food-drink-3"
+
+
+def test_admin_ticket_search_by_subject_brand_and_number(make_brand: Any) -> None:
+    """Search used a non-existent `user__brands` relation, so any ?q= answered 500."""
+    from apps.support.services import create_ticket
+
+    adm, _ = _make_admin_client(AdminRole.SUPER_ADMIN)
+    brand = make_brand(name="Zesty Labs")
+    t = create_ticket(user=brand.user, topic="other", subject="Refund please", message="hi")
+    for q in ("Refund", "zesty", f"LL-{t.number}", str(t.number)):
+        r = adm.get(f"/v1/admin/support/tickets/?q={q}")
+        assert r.status_code == 200, q
+        assert [x["id"] for x in r.json()["data"]] == [str(t.id)], q
+    assert adm.get("/v1/admin/support/tickets/?q=nomatch").json()["data"] == []

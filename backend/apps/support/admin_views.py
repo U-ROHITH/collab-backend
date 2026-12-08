@@ -102,7 +102,7 @@ class AdminTicketListView(APIView):
                 Q(subject__icontains=q_clean)
                 | Q(user__email__icontains=q_clean)
                 | Q(user__creator__display_name__icontains=q_clean)
-                | Q(user__brands__name__icontains=q_clean)
+                | Q(user__brand__name__icontains=q_clean)
             )
             if num_search is not None:
                 filter_expr |= Q(number=num_search)
