@@ -129,6 +129,11 @@ class AdminCreateAccountInput(StrictSerializer):
     )
     reason = serializers.CharField(max_length=500, required=False, allow_blank=True, default="")
     note = serializers.CharField(max_length=2000, required=False, allow_blank=True, default="")
+    profile = serializers.JSONField(
+        required=False,
+        help_text="Onboarding details: the creator fields of PATCH /v1/creators/me/ (plus packages) or the brand "
+        "fields of PATCH /v1/brands/me/. Field errors come back under details.profile.<field>.",
+    )
 
     def validate_email(self, value: str) -> str:
         return value.strip().lower()
@@ -168,7 +173,29 @@ class AdminCreateAccountInput(StrictSerializer):
                 validate_password(password, user=candidate, password_validators=_APP_PASSWORD_VALIDATORS)
             except DjangoValidationError as exc:
                 raise serializers.ValidationError({"password": list(exc.messages)}) from None
+        if "profile" in attrs:
+            self._validate_profile(attrs)
         return attrs
+
+    @staticmethod
+    def _validate_profile(attrs: dict[str, Any]) -> None:
+        from apps.identity.admin_account_profile import validate_profile
+
+        raw = attrs["profile"]
+        try:
+            profile = validate_profile(attrs["accountType"], raw)
+        except serializers.ValidationError as exc:
+            raise serializers.ValidationError({"profile": exc.detail}) from None
+        profile_phone = profile.get("phone")
+        if profile_phone:
+            if not attrs.get("phone"):
+                attrs["phone"] = profile_phone
+            elif attrs["phone"] != profile_phone:
+                raise serializers.ValidationError(
+                    {"profile": {"phone": ["This differs from the account's mobile number. Enter the same number."]}}
+                )
+        attrs["profile"] = profile
+        attrs["_profileRaw"] = raw
 
 
 class AdminCreateAccountResult(serializers.Serializer):

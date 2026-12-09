@@ -148,6 +148,7 @@ def admin_create_account(*, admin: User, data: dict[str, Any]) -> CreatedAccount
     """Create the user and profile the way website sign-up does. KYC and business checks stay not-started."""
     from apps.brands.services import create_brand_for_user
     from apps.creators.services import create_creator_for_user
+    from apps.identity.admin_account_profile import audit_copy, save_profile
     from apps.identity.services import record_audit
 
     email, phone, role = data["email"], data.get("phone"), data["accountType"]
@@ -172,6 +173,8 @@ def admin_create_account(*, admin: User, data: dict[str, Any]) -> CreatedAccount
                 profile.save(update_fields=["contact_name", "updated_at"])
             else:
                 profile = create_creator_for_user(user=user, display_name=data["fullName"])
+            if data.get("profile"):
+                save_profile(account_type=role, profile=profile, data=data["profile"])
             AuditLog.objects.create(
                 actor=user,
                 action="signup.completed",
@@ -187,6 +190,8 @@ def admin_create_account(*, admin: User, data: dict[str, Any]) -> CreatedAccount
             }
             if data.get("note"):
                 detail["note"] = data["note"]
+            if "_profileRaw" in data:
+                detail["profile"] = audit_copy(data["_profileRaw"])
             record_audit(admin=admin, action="account.create", target=user, detail=detail)
     except IntegrityError:
         raise Conflict("This email or mobile number is already used.", code="USER_EXISTS") from None
