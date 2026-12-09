@@ -6,6 +6,7 @@ never included here (contact stays on-platform; see docs/03-security.md).
 
 from typing import Any
 
+from apps.brands.handles import instagram_username
 from apps.core.media import sign_media_url
 from apps.creators.models import replies_within_label
 
@@ -46,6 +47,7 @@ def brand_public(b: Any) -> dict[str, Any]:
         "image": logo_url,
         "industry": b.industry,
         "website": b.website or None,
+        "instagram": instagram_username(getattr(b, "instagram", "")),
         "city": city,
         "location": getattr(b, "location", "") or city,
     }

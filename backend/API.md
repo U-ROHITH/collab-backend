@@ -196,7 +196,7 @@ Deliverables have no status of their own; the order status says where the work i
 ## Brands, lists, cart
 | Method | Path | Who |
 |---|---|---|
-| GET/PATCH | `/v1/brands/me/` | brand (`name, website, industry, legalName, gstin, stateCode, billingAddress`) |
+| GET/PATCH | `/v1/brands/me/` | brand (`name, website, industry, legalName, gstin, stateCode, billingAddress, instagram`). `instagram` is the bare username (`"mirevo.skin"`, `""` when not set); PATCH accepts a username, `@username` or a profile link and saves the username (1–30 letters, numbers, `.`, `_`; else 400 on `instagram`). Creators see it as `brand.instagram` in offers, orders, chats and campaigns. |
 | GET/POST | `/v1/lists/` | brand |
 | GET/PATCH/DELETE | `/v1/lists/{id}/` | brand |
 | POST | `/v1/lists/{id}/creators/` `{creatorId}` | brand |

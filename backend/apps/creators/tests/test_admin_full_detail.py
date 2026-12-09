@@ -317,11 +317,11 @@ def test_admin_brand_detail_returns_all_saved_fields_and_user_metadata(make_bran
     assert d["phone"] == "+919845022334"
     assert d["email"] == "partnerships@verdaskincare.in"
     assert d["logoUrl"] and "/v1/media/signed/?" in d["logoUrl"]
-    assert d["instagram"] == "https://instagram.com/verdaskincare"
+    assert d["instagram"] == "verdaskincare"  # links are saved as the bare username
     assert d["linkedin"] == "https://linkedin.com/company/verda-skincare"
     assert d["twitter"] == "https://x.com/verdaskincare"
     assert d["youtube"] == "https://youtube.com/@verdaskincare"
-    assert d["socials"]["instagram"] == "https://instagram.com/verdaskincare"
+    assert d["socials"]["instagram"] == "verdaskincare"
     assert d["socialLinks"] == d["socials"]
     assert d["socials"]["pinterest"] == "https://pinterest.com/verdaskincare"
     assert d["user"]["id"] == str(owner.id)

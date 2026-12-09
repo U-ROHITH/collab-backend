@@ -5,6 +5,7 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.validators import URLValidator
 from rest_framework import serializers
 
+from apps.brands.handles import clean_instagram_username, instagram_username
 from apps.brands.models import Brand, BrandList, CartItem
 from apps.core.media import clean_submitted_media_url, sign_media_url
 from apps.core.serializers import StrictSerializer, UsageRightsSerializer
@@ -18,10 +19,14 @@ class BrandBriefSerializer(serializers.ModelSerializer):
     userId = serializers.UUIDField(source="owner_id", read_only=True)  # noqa: N815
     logoUrl = serializers.SerializerMethodField()  # noqa: N815
     accountStatus = serializers.CharField(source="owner.status", read_only=True)  # noqa: N815
+    instagram = serializers.SerializerMethodField()
 
     class Meta:
         model = Brand
-        fields = ("id", "userId", "name", "logoUrl", "accountStatus")
+        fields = ("id", "userId", "name", "logoUrl", "instagram", "accountStatus")
+
+    def get_instagram(self, obj: Brand) -> str:
+        return instagram_username(obj.instagram)
 
     def get_logoUrl(self, obj: Brand) -> str | None:  # noqa: N802
         return sign_media_url(obj.logo_url)
@@ -39,7 +44,7 @@ class BrandOutput(serializers.ModelSerializer):
     stateCode = serializers.CharField(source="state_code")  # noqa: N815
     billingAddress = serializers.SerializerMethodField()  # noqa: N815
     billingEmail = serializers.SerializerMethodField()  # noqa: N815
-    instagram = serializers.CharField(allow_blank=True)
+    instagram = serializers.SerializerMethodField(help_text='Bare username, e.g. "mirevo.skin"; "" when not set.')
     linkedin = serializers.CharField(allow_blank=True)
     twitter = serializers.SerializerMethodField()
     youtube = serializers.SerializerMethodField()
@@ -129,6 +134,9 @@ class BrandOutput(serializers.ModelSerializer):
     def _extra_socials(self, obj: Brand) -> dict[str, Any]:
         return obj.social_links if isinstance(obj.social_links, dict) else {}
 
+    def get_instagram(self, obj: Brand) -> str:
+        return instagram_username(obj.instagram)
+
     def get_twitter(self, obj: Brand) -> str:
         return str(self._extra_socials(obj).get("twitter") or "")
 
@@ -141,7 +149,7 @@ class BrandOutput(serializers.ModelSerializer):
     def get_socials(self, obj: Brand) -> dict[str, Any]:
         combined = {k: v for k, v in self._extra_socials(obj).items() if v}
         if obj.instagram:
-            combined["instagram"] = obj.instagram
+            combined["instagram"] = instagram_username(obj.instagram)
         if obj.linkedin:
             combined["linkedin"] = obj.linkedin
         return combined
@@ -217,6 +225,9 @@ class BrandInput(StrictSerializer):
 
         return normalize_phone(value or "")
 
+    def validate_instagram(self, value: str | None) -> str:
+        return clean_instagram_username(value)
+
     def validate_logoUrl(self, value: str | None) -> str:  # noqa: N802
         return clean_submitted_media_url(value)
 
@@ -233,6 +244,13 @@ class BrandInput(StrictSerializer):
         for text_key in ("about", "location", "contactName", "contactRole"):
             if text_key in attrs and attrs[text_key] is None:
                 attrs[text_key] = ""
+        for map_key in ("socials", "socialLinks"):
+            links = attrs.get(map_key)
+            if isinstance(links, dict) and "instagram" in links:
+                try:
+                    attrs[map_key] = {**links, "instagram": clean_instagram_username(links["instagram"])}
+                except serializers.ValidationError as exc:
+                    raise serializers.ValidationError({map_key: {"instagram": exc.detail}}) from None
         return attrs
 
 
